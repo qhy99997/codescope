@@ -1,0 +1,65 @@
+# CodeScope
+
+CodeScope 是一个自包含的本地 Antigravity 插件，面向中大型代码仓库提供三层协同代码理解能力与独立本地网页观测面板：
+
+- **宏观模块专家（`codescope_experts` MCP）**：按业务目录自动将仓库划分为模块专家分片（默认目标 `180,000` tokens、上限 `260,000` tokens），通过 4 层冷热稳定提示词布局（固定 System Prompt → 模块冷区 → 共享底座 → 模块热区）最大化服务端前缀缓存命中率，并以无状态单轮并发方式回答跨模块业务问题。
+- **内置精确检索（`grep_search`）**：打包独立 `bin/rg.exe`（并保留 `PATH rg` 与纯 Python 正则降级链），既供主会话调用，也作为模块专家内部的只读搜索工具（最多 2 轮）。
+- **符号级 LSP 导航（`codescope_lsp` MCP）**：集成开源 `oraios/serena`，提供跨文件定义跳转与全量引用追踪。
+- **独立本地网页管理面板（`http://127.0.0.1:18765`）**：纯标准库 HTTP 服务提供的离线单页应用，实时观测 Token 消耗、前缀缓存命中率、分阶段请求耗时与分片水位，并支持在线热改配置与 API 连通性测试。
+
+## 目录结构
+
+```text
+codescope/
+├── plugin.json                 # Antigravity 插件清单
+├── mcp_config.json             # codescope_experts 与 codescope_lsp 服务定义
+├── config.example.json         # 默认配置模板
+├── pyproject.toml              # Python 3.11+ 依赖与打包配置
+├── assets/logo.svg             # 插件图标
+├── bin/
+│   ├── rg.exe                  # 独立内置 ripgrep 可执行文件
+│   └── open-dashboard.cmd      # 独立启动/打开管理面板脚本
+├── rules/AGENTS.md             # 全局防打扰边界、工具路由与源码核实规范
+├── skills/
+│   ├── codescope/SKILL.md      # 详细调查工作流说明
+│   └── codescope-init/SKILL.md # 显式启动与仓库首次分片初始化技能
+├── src/codescope/              # MCP 服务端、分片引擎、遥测与独立面板源码
+├── tests/                      # 单元与端到端测试套件
+└── data/                       # 运行态配置、分片状态与 SQLite 统计库（自动生成）
+```
+
+## 快速开始
+
+1. **配置 API 参数**：
+   - 运行 `bin\open-dashboard.cmd` 或在浏览器打开 `http://127.0.0.1:18765`。
+   - 进入 **Settings** 页面配置 OpenAI 兼容接口的 `base_url`、`api_key`、`model`，点击 **Ping API** 验证连通性。
+   - 也可通过环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` 分片与检索参数。
+
+2. **显式初始化工作区分片（防打扰机制）**：
+   - 作为全局插件，日常聊天、通用问答、非代码目录与小规模单文件任务不会触发扫描或调用外部模型；`list_modules` 仅作只读检查，`ask_module` / `ask_modules_parallel` 不会静默初始化未分片目录。
+   - 首次为目标中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用 `init_workspace(workspace_path="<repo_root>")`（默认 `generate_summaries=False`，零 Token 本地启发式分片；需要 AI 摘要可传 `generate_summaries=True`）。
+   - 初始化完成后，即可使用 `ask_module` / `ask_modules_parallel` 开展跨模块调查，使用 `grep_search` 精确定位文本，使用 Serena 的 `activate_project` 与符号工具追踪定义和引用。
+
+3. **预热 Serena 缓存（可选）**：
+   ```powershell
+   uvx --from git+https://github.com/oraios/serena serena --help
+   ```
+
+## MCP 工具列表（`codescope_experts`）
+
+| 工具名 | 用途 |
+| :--- | :--- |
+| `init_workspace` | 显式扫描代码仓库、构建/刷新模块分片与冷区基线（默认零 Token 本地启发式摘要，可选生成 LLM 摘要；拒绝系统/个人根目录） |
+| `list_modules` | 只读查看仓库模块通讯录、目录规则、Token 水位与模块摘要（未初始化时不扫描不落盘） |
+| `ask_module` | 向单个模块专家发起无状态提问，返回带文件与符号证据及跨模块线索的回答 |
+| `ask_modules_parallel` | 在受控并发下同时向多个模块专家提问 |
+| `grep_search` | 执行遵循忽略规则的快速正则/文本检索，返回 `rel_path:line:text` |
+| `get_dashboard_url` | 返回独立本地管理面板地址，可选直接在系统浏览器打开 |
+
+## 开发与测试
+
+```powershell
+Set-Location <PLUGIN_ROOT>
+uv sync --extra dev
+.\.venv\Scripts\pytest.exe -v
+```

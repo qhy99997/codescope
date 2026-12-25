@@ -1,0 +1,24 @@
+# Runtime state, user API keys, and telemetry DB
+data/
+
+# Python environments, caches, and build outputs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local benchmark reports (may include local machine paths and private endpoints)
+bench/results/
+
+# Local environment secrets and OS metadata
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

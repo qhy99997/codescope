@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="cs-bg" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="cs-ring" x1="22" y1="22" x2="106" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="cs-accent" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded badge with ~11% transparent outer margin -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#cs-bg)" stroke="url(#cs-ring)" stroke-width="3.5"/>
+  <!-- Stacked module shard plates (cold / shared / hot layers) -->
+  <rect x="30" y="34" width="44" height="10" rx="4" fill="#38BDF8" fill-opacity="0.92"/>
+  <rect x="30" y="50" width="36" height="10" rx="4" fill="#818CF8" fill-opacity="0.92"/>
+  <rect x="30" y="66" width="28" height="10" rx="4" fill="#F59E0B" fill-opacity="0.95"/>
+  <!-- Scope lens / precision reticle overlapping shards -->
+  <circle cx="76" cy="74" r="20" fill="#0F172A" fill-opacity="0.88" stroke="url(#cs-accent)" stroke-width="4.5"/>
+  <circle cx="76" cy="74" r="6" fill="#38BDF8"/>
+  <!-- Crosshair ticks -->
+  <path d="M76 49V56M76 92V99M51 74H58M94 74H101" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
+  <!-- Handle diagonal -->
+  <path d="M90.5 88.5L101 99" stroke="#22D3EE" stroke-width="5.5" stroke-linecap="round"/>
+</svg>

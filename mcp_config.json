@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "experts": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--directory", "${PLUGIN_ROOT}",
+        "--no-sync",
+        "python", "-m", "codescope.server",
+        "--data-dir", "${PLUGIN_ROOT}/data"
+      ],
+      "env": {
+        "CODESCOPE_PLUGIN_ROOT": "${PLUGIN_ROOT}",
+        "CODESCOPE_DATA_DIR": "${PLUGIN_ROOT}/data",
+        "PYTHONUNBUFFERED": "1"
+      }
+    },
+    "lsp": {
+      "command": "uvx",
+      "args": [
+        "--from", "git+https://github.com/oraios/serena",
+        "serena", "start-mcp-server",
+        "--context", "ide-assistant",
+        "--enable-web-dashboard", "false"
+      ]
+    }
+  }
+}

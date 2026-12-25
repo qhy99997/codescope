@@ -1,0 +1,74 @@
+---
+name: codescope
+description: >-
+  Workflow guide for CodeScope: initialize sharded long-context module experts,
+  run parallel cross-module investigations with prefix-cache stability, combine
+  bundled ripgrep search and Serena LSP symbol navigation, inspect telemetry on
+  the standalone local web dashboard, and configure per-repo overrides.
+---
+
+# CodeScope 使用指南
+
+CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文本检索（`grep_search`）、Serena 符号级 LSP 导航（`codescope_lsp`）以及独立本地网页管理面板整合为统一的代码库调查工作流。
+
+## 一、三层工具分工
+
+| 调查目标 | 首选工具 | 说明 |
+| :--- | :--- | :--- |
+| 精确文本、报错信息、配置键与行号反查 | `codescope_experts.grep_search` | 优先使用内置 `bin/rg.exe`，自动遵循 `.gitignore` 与安全过滤 |
+| 符号定义、全量引用、重构边界 | `codescope_lsp`（Serena） | 首次使用前须调用 `activate_project(project=<workspace_root>)` |
+| 宏观架构、跨模块影响、大文件（>400 行）或跨层 Bug 诊断 | `codescope_experts.ask_module` / `ask_modules_parallel` | 长上下文模块专家，4 层冷热布局保障前缀缓存稳定，收敛根因与可检索锚点 |
+
+## 二、标准调查工作流
+
+### 1. 首次启动与查看模块通讯录
+- **防打扰机制**：作为全局插件，日常聊天、通用问答、非代码目录和小规模单文件任务不会触发分片或外部专家调用。
+- **只读探测状态**：调用 `list_modules(workspace_path="<repo_root>")` 仅执行只读检查（若仓库尚未初始化，不会扫描目录，也不会创建分片或消耗 Token）。
+- **显式初始化（推荐使用 `codescope-init` 技能）**：首次为中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用：
+  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片；如需同时用外部模型生成中文模块摘要，可传 `generate_summaries=True`）。
+- 分片元数据存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/shards.json`，保持目标仓库目录整洁。
+- `ask_module` / `ask_modules_parallel` 要求目标仓库已完成初始化，避免在未初始化目录上误发外部模型请求。
+
+### 2. 单模块与并发多模块调查
+- 单点业务调查：调用 `ask_module(workspace_path, module_id, question, enable_rg=True)`。
+- 跨模块链路追踪：
+  1. 根据模块通讯录锁定首批相关模块，使用 `ask_modules_parallel(workspace_path, queries=[...])` 并发提问。
+  2. 检查每个专家返回的 **`跨模块线索`** 小节。
+  3. 围绕新增线索发起下一轮 `ask_modules_parallel` 接力调查。
+
+### 3. 结合 Serena LSP 与源码核实
+- 使用 Serena 前先激活目标工作区：`activate_project(project="<repo_root>")`。
+- 若本机首次触发 `uvx` 拉取 Serena 导致超时，可在本机终端运行一次预热命令：
+  ```powershell
+  uvx --from git+https://github.com/oraios/serena serena --help
+  ```
+- 专家上下文按原始源码拼接，不注入行号（以节省冷区 Token 并保护前缀缓存）。执行任何代码修改前，按专家给出的 `相对路径` 与可检索锚点（符号名、选择器、DOM ID 或配置键），先用 `grep_search`（配合 `path_glob`）或 Serena LSP 定位精确行号，再按行号切片读取原文核实，保持主会话上下文精简。
+
+## 三、独立本地网页管理面板
+
+- MCP 服务启动时会自动在本地回环地址 `127.0.0.1:18765` 启动或复用独立管理面板。
+- 调用 `get_dashboard_url(open_in_browser=False)` 可查看当前面板地址；设置 `open_in_browser=True` 或直接运行插件目录下的 `bin\open-dashboard.cmd` 可在浏览器打开。
+- 面板支持四项核心操作：
+  1. **Overview**：总 Token 消耗、综合前缀缓存命中率、估算费用与缓存节省、平均/P95 耗时及各模块柱状分布。
+  2. **Requests**：查看 `assemble_ms / llm_ms / rg_ms / total_ms` 分阶段耗时、内部 `rg` 工具轮数、单次缓存命中率，展开查看冷区/共享底座/热区 Token 构成与报错信息。
+  3. **Shards**：检查各工作区模块分片的目录 glob、三段冷热水位条与超限告警，并支持一键重建分片基线（重新收敛热区回冷区以提升前缀缓存命中）。
+  4. **Settings**：热修改 API 地址/密钥/模型、分片目标与上限 Token、并发数、计费单价与面板端口，并支持 `Ping` 测试连通性与清空统计日志。
+
+## 四、单仓库配置覆盖（`.codescope.json`）
+
+可在特定代码仓库根目录放置 `.codescope.json`，仅覆盖需要定制的字段（与全局 `data/config.json` 深度合并，且支持环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖）：
+
+```json
+{
+  "sharding": {
+    "target_tokens": 160000,
+    "max_tokens": 240000,
+    "shared_base_max_tokens": 20000,
+    "separate_tests": true
+  },
+  "expert": {
+    "enable_internal_rg": true,
+    "max_tool_rounds": 2
+  }
+}
+```

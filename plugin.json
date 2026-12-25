@@ -1,0 +1,12 @@
+{
+  "name": "codescope",
+  "displayName": "CodeScope",
+  "version": "1.0.0",
+  "description": "Sharded long-context codebase experts with prefix-cache optimization, bundled ripgrep search, Serena LSP symbol navigation, and a standalone web dashboard.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "启动 CodeScope：使用 codescope-init 技能为当前代码仓库初始化模块专家分片",
+    "并行向相关模块专家调查这个跨模块问题的根因与调用链路",
+    "查看 CodeScope 独立管理面板地址，检查缓存命中率与请求计时"
+  ]
+}
