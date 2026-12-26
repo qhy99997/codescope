@@ -32,6 +32,7 @@ from codescope.config import CodeScopeConfig, load_config
 from codescope.llm_client import ExpertAnswer, probe_module_cache_async
 from codescope.prompt_builder import get_git_dirty_files
 from codescope.sharder import ensure_shard_plan
+from codescope.snapshot import prepare_workspace_context
 from codescope.telemetry import TelemetryStore
 
 logger = logging.getLogger("codescope.keepalive")
@@ -415,8 +416,23 @@ class KeepAliveManager:
         if not ws_dir.is_dir():
             return ExpertAnswer(module_id=module_id, ok=False, text="", error_message=f"Workspace missing: {ws_dir}")
         ws_cfg = load_config(data_dir=self.data_dir, workspace_path=ws_dir, apply_env=True)
-        plan, scan, _ = ensure_shard_plan(ws_dir, ws_cfg.sharding, data_dir=self.data_dir, refresh=False)
-        dirty = get_git_dirty_files(ws_dir)
+        plan, scan, _ = ensure_shard_plan(
+            ws_dir,
+            ws_cfg.sharding,
+            data_dir=self.data_dir,
+            refresh=False,
+            ignore_globs=ws_cfg.scanner.ignore_globs,
+        )
+        plan, snapshot, _, _ = prepare_workspace_context(
+            ws_dir,
+            plan,
+            scan,
+            ws_cfg,
+            data_dir=self.data_dir,
+            module_ids=[module_id],
+            allow_auto_rebase=False,
+        )
+        dirty = None if snapshot is not None else get_git_dirty_files(ws_dir)
         return await probe_module_cache_async(
             plan=plan,
             scan=scan,
@@ -424,6 +440,7 @@ class KeepAliveManager:
             config=ws_cfg,
             telemetry=telemetry,
             dirty_files=dirty,
+            snapshot=snapshot,
         )
 
     async def run_tick_async(self, *, cfg: CodeScopeConfig | None = None) -> dict[str, Any]:

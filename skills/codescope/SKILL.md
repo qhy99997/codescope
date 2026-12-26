@@ -25,19 +25,21 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
 - **防打扰机制**：作为全局插件，日常聊天、通用问答、非代码目录和小规模单文件任务不会触发分片或外部专家调用。
 - **只读探测状态**：调用 `list_modules(workspace_path="<repo_root>")` 仅执行只读检查（若仓库尚未初始化，不会扫描目录，也不会创建分片或消耗 Token）。
 - **显式初始化（推荐使用 `codescope-init` 技能）**：首次为中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用：
-  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片；如需同时用外部模型生成中文模块摘要，可传 `generate_summaries=True`）。
+  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片，秒级完成）。
+  - 如需同时生成中文业务摘要，传 `generate_summaries=True`（默认**后台异步生成并自动写回基线**，不阻塞初始化返回；仅在明确需等待完成时传 `wait_for_summaries=True`）。
+  - 如需在不写入基线的前提下预览拆分方案与子目录 Token 分布，可传 `preview=True`。
 - 分片元数据存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/shards.json`，保持目标仓库目录整洁。
 - `ask_module` / `ask_modules_parallel` 要求目标仓库已完成初始化，避免在未初始化目录上误发外部模型请求。
 
 ### 2. 单模块与并发多模块调查
 - 单点业务调查：调用 `ask_module(workspace_path, module_id, question, enable_rg=True)`。
-- 跨模块链路追踪：
-  1. 根据模块通讯录锁定首批相关模块，使用 `ask_modules_parallel(workspace_path, queries=[...])` 并发提问。
-  2. 检查每个专家返回的 **`跨模块线索`** 小节。
-  3. 围绕新增线索发起下一轮 `ask_modules_parallel` 接力调查。
+- 跨模块链路追踪与全仓核查（如审核交接文档、对照需求盘点实现进度，或准备批量读取多个 >400 行大文件时）：
+  1. 先用只读 `list_modules` 确认已分片，避免在主会话直接批量整篇 `read_file` 塞爆上下文。
+  2. 根据模块通讯录锁定首批相关模块，使用 `ask_modules_parallel(workspace_path, queries=[...])` 将核查清单并发交给对应专家在外部消化。
+  3. 检查每个专家返回的 **`跨模块线索`** 小节，围绕新增线索发起下一轮 `ask_modules_parallel` 接力调查。
 
 ### 3. 结合 Serena LSP 与源码核实
-- 使用 Serena 前先激活目标工作区：`activate_project(project="<repo_root>")`。
+- **按需延迟激活**：`codescope-init` 分片阶段不要顺带预激活 Serena（首次激活需加载语言服务与项目索引，冷启动较慢）；仅在确实需要符号定义跳转、全量引用追踪或安全重构时，再调用 `activate_project(project="<repo_root>")`。
 - 若本机首次触发 `uvx` 拉取 Serena 导致超时，可在本机终端运行一次预热命令：
   ```powershell
   uvx --from git+https://github.com/oraios/serena serena --help
@@ -56,7 +58,13 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
 
 ## 四、单仓库配置覆盖（`.codescope.json`）
 
-可在特定代码仓库根目录放置 `.codescope.json`，仅覆盖需要定制的字段（与全局 `data/config.json` 深度合并，且支持环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖）：
+可在特定代码仓库根目录放置 `.codescope.json`，仅覆盖需要定制的字段（与全局 `data/config.json` 深度合并，且支持环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖）。
+
+**安全与支持边界**：
+- `.codescope.json` **仅允许覆盖** `sharding`、`expert`、`context`、`scanner` 四个安全节；`api`、`dashboard`、`pricing`、`keepalive` 始终以全局配置为准，不会受仓库内文件影响。
+- `context` 支持配置 `update_mode`（`diff_overlay` 冻结基线 + 增量 Diff / `cold_hot` 冷热迁移）、`diff_context_mode`（`function` 函数上下文 `-W` / `unified` 固定行数 `-U`）、`diff_unified_lines`、`diff_max_function_lines` 以及自动刷新基线开关与阈值（`auto_rebase_enabled`、`auto_rebase_max_tokens`、`auto_rebase_max_ratio`）。
+- `scanner.ignore_globs` 接受相对路径的 gitignore 风格规则（仅追加忽略，不支持 `!` 反选、绝对路径或 `..`），**仅作用于模块分片与专家扫描**，不影响仓库自身的 `.gitignore` 追踪，适合排除“需进 Git 但不该占专家 Token 预算”的生成物（如 `**/Gen/**`、`*.generated.cs`）。
+- 插件内置黑名单已默认忽略 `.serena/`、`.codescope.json`、`.godot/`、`.import/`、`*.uid`、各类 lock 文件、二进制与敏感凭据文件，无需在仓库中重复配置。
 
 ```json
 {
@@ -64,11 +72,26 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
     "target_tokens": 160000,
     "max_tokens": 240000,
     "shared_base_max_tokens": 20000,
-    "separate_tests": true
+    "separate_tests": true,
+    "max_concurrency": 4
   },
   "expert": {
     "enable_internal_rg": true,
     "max_tool_rounds": 2
+  },
+  "context": {
+    "update_mode": "diff_overlay",
+    "diff_context_mode": "function",
+    "diff_unified_lines": 5,
+    "diff_max_function_lines": 300,
+    "auto_rebase_enabled": true,
+    "auto_rebase_max_tokens": 20000,
+    "auto_rebase_max_ratio": 0.15
+  },
+  "scanner": {
+    "ignore_globs": [
+      "src/**/Gen/**"
+    ]
   }
 }
 ```

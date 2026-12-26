@@ -126,7 +126,7 @@ def _run_rg_subprocess(
         cmd.append("--ignore-case")
 
     # Exclude common high-noise directories early (negative globs only so ripgrep stays in search-all mode)
-    for d in ("node_modules", ".venv", "venv", "__pycache__", ".git", "target", "dist", "build"):
+    for d in ("node_modules", ".venv", "venv", "__pycache__", ".git", "target", "dist", "build", ".serena"):
         cmd.append(f"--glob=!{d}/**")
     cmd.append("--glob=!.env")
 

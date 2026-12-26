@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -720,9 +721,10 @@ def ensure_shard_plan(
     *,
     data_dir: str | Path | None = None,
     refresh: bool = False,
+    ignore_globs: Sequence[str] | None = None,
 ) -> tuple[ShardPlan, ScanResult, bool]:
     """Load existing ShardPlan or build & persist a fresh one. Returns (plan, scan, rebuilt)."""
-    scan = scan_workspace(workspace_path)
+    scan = scan_workspace(workspace_path, ignore_globs=ignore_globs)
     if not refresh:
         existing = load_shard_plan(workspace_path, data_dir=data_dir)
         if existing is not None:
@@ -730,4 +732,7 @@ def ensure_shard_plan(
 
     plan = build_shard_plan(scan, sharding_cfg)
     save_shard_plan(plan, data_dir=data_dir)
+    from codescope.snapshot import build_baseline_snapshot, save_baseline_snapshot
+
+    save_baseline_snapshot(build_baseline_snapshot(plan, scan), data_dir=data_dir)
     return plan, scan, True

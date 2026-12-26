@@ -19,16 +19,19 @@ def test_scanner_filters_noise_locks_binaries_and_gitignore(tmp_path: Path) -> N
     (tmp_path / "src" / "util.ts").write_text("export const x = 42;\n", encoding="utf-8")
 
     # Ignored multi-language dirs
-    for d in ["node_modules/pkg", ".venv/lib", "__pycache__", "target/debug", ".godot/cache", "Library/Artifacts"]:
+    for d in ["node_modules/pkg", ".venv/lib", "__pycache__", "target/debug", ".godot/cache", ".serena/cache", "Library/Artifacts"]:
         p = tmp_path / d
         p.mkdir(parents=True)
         (p / "ignored.py").write_text("print('noise')\n", encoding="utf-8")
+    (tmp_path / ".serena" / "project.yml").write_text("project_name: demo\n", encoding="utf-8")
 
-    # Ignored lock files & minified bundles
+    # Ignored lock files, minified bundles & Godot .uid sidecars
     (tmp_path / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
     (tmp_path / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
     (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     (tmp_path / "src" / "bundle.min.js").write_text("var a=1;\n", encoding="utf-8")
+    (tmp_path / "src" / "app.cs.uid").write_text("uid://abcdef123456\n", encoding="utf-8")
+    (tmp_path / ".codescope.json").write_text('{"sharding": {"target_tokens": 120000}}\n', encoding="utf-8")
 
     # Binary extension & null-byte file
     (tmp_path / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
@@ -52,12 +55,38 @@ def test_scanner_filters_noise_locks_binaries_and_gitignore(tmp_path: Path) -> N
     assert "Cargo.lock" not in rels
     assert "uv.lock" not in rels
     assert "src/bundle.min.js" not in rels
+    assert "src/app.cs.uid" not in rels
+    assert ".codescope.json" not in rels
     assert "logo.png" not in rels
     assert "src/raw.txt" not in rels
     assert "generated/gen.py" not in rels
     assert "debug.log" not in rels
     assert "src/local_only.py" not in rels
-    assert not any("node_modules" in r or ".venv" in r or ".godot" in r for r in rels)
+    assert not any("node_modules" in r or ".venv" in r or ".godot" in r or ".serena" in r for r in rels)
+
+
+def test_scanner_extra_ignore_globs_and_sanitization(tmp_path: Path) -> None:
+    (tmp_path / "src" / "Gen").mkdir(parents=True)
+    (tmp_path / "src" / "Core").mkdir(parents=True)
+    (tmp_path / "src" / "Core" / "Main.cs").write_text("class Main {}\n", encoding="utf-8")
+    (tmp_path / "src" / "Core" / "Auto.generated.cs").write_text("class Auto {}\n", encoding="utf-8")
+    (tmp_path / "src" / "Gen" / "ByteBuf.cs").write_text("class ByteBuf {}\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=123456\n", encoding="utf-8")
+
+    scan = scan_workspace(
+        tmp_path,
+        ignore_globs=[
+            "src/Gen/**",
+            "*.generated.cs",
+            "!.env",
+            "/etc/passwd",
+            "../escape/**",
+            "# comment",
+        ],
+    )
+    rels = [f.rel_path for f in scan.files]
+    assert rels == ["src/Core/Main.cs"]
+    assert ".env" in scan.skipped_secret_files
 
 
 def test_secret_file_blocking_and_env_template_allowlist(tmp_path: Path) -> None:

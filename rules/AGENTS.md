@@ -4,8 +4,11 @@
 
 ## 0. 触发边界与零打扰原则（最高优先级）
 
-- **纯聊天、通用知识问答、概念讨论、文案/翻译、非代码目录，或无需读取源码即可回答的问题**：**严禁调用** `codescope_experts`（`init_workspace` / `list_modules` / `ask_module` / `ask_modules_parallel` / `grep_search`）及 `codescope_lsp`（Serena）。
-- **小范围代码任务（仅涉及 1–2 个已知小文件 <400 行、单点小改动或小型脚本仓库）**：直接读取目标文件或使用轻量检索，**不要**初始化或调用模块专家。
+- **纯聊天、通用知识问答、概念讨论、文案/翻译、非代码目录，或无需读取源码即可回答的问题**：**严禁调用** CodeScope 插件的任意工具（含 `codescope_experts` 与 `codescope_lsp`）。
+- **免初始化的本地工具（任意代码仓库直接可用）**：
+  - `codescope_experts.grep_search`（内置 ripgrep，纯本地零费用）与 `codescope_lsp`（Serena，按需 `activate_project`）**均不依赖 `init_workspace`**；只要当前任务是在代码仓库内检索文本、查符号定义或追引用，无论该仓库是否初始化过模块分片，都可以直接使用。
+  - `init_workspace` **仅是**启用宏观模块专家（`ask_module` / `ask_modules_parallel`）的前置条件。
+- **小范围代码任务（仅涉及 1–2 个已知小文件 <400 行、单点小改动或小型脚本仓库）**：直接读取目标文件或使用 `grep_search` / 按需 `codescope_lsp`，**不要**初始化或调用模块专家。
 - **未初始化仓库禁止静默分片**：`list_modules` 为只读检查。如果目标仓库尚未初始化 CodeScope，**禁止静默自动调用 `init_workspace` 或向外部模型发送源码**；仅当用户主动触发 `codescope-init` 技能（如要求“启动/初始化 CodeScope”），或确实面对大型跨模块源码调查且**先征得用户同意**后，再执行 `init_workspace`。
 
 ## 1. 精确文本、错误码、字面量与行号反查
@@ -14,16 +17,16 @@
 
 ## 2. 符号定义、类型跳转与全量引用追踪
 
-- 仅在需要跨文件符号级分析时调用 `codescope_lsp`（Serena MCP）。
+- 仅在需要跨文件符号级分析或重构时按需调用 `codescope_lsp`（Serena MCP）；**不要在 `codescope-init` 阶段预激活 Serena**，以免冷启动拖慢初始化。
 - 首次进入目标代码仓库调用 Serena 前，先执行 `activate_project(project=<workspace_root>)` 激活工作区。
 - 若首次冷启动拉取较慢，提示用户在本机运行 `uvx --from git+https://github.com/oraios/serena serena --help` 预热缓存后重试。
 
-## 3. 宏观模块调研、大文件深度排查与跨层 Bug 诊断
+## 3. 宏观调研、跨模块核查与大文件批量读取刹车
 
-- 涉及宏观业务链路、跨模块影响分析、大文件（约 >400 行）内部排查，或归属层未明（前端/后端/数据层）的 Bug 诊断时：
-  1. 先调用只读 `list_modules(workspace_path)` 检查当前仓库是否已初始化分片。
-  2. **已初始化**：通过 `ask_module` 或 `ask_modules_parallel` 交由模块专家在外部消费源码，收敛根因、`相对路径` 与可检索锚点（符号名、选择器、DOM ID 或配置键）；当回答列出 `跨模块线索` 时，使用 `ask_modules_parallel` 并发追查关联模块。
-  3. **未初始化**：不要静默初始化；先向用户确认是否通过 `codescope-init` 技能为该仓库建立分片，或在用户拒绝/仓库较小时改用 `grep_search` 与切片读取。
+- **典型触发场景**：宏观业务链路、跨模块影响分析、**审核交接文档 / 对照需求或提交盘点多模块实现进度**、大文件（约 >400 行）内部排查、归属层未明（前端/后端/数据层）的 Bug 诊断。
+- **批量 `read_file` 前置刹车**：只要发现本次任务需要**跨文件核对 ≥3 个源码文件**，或准备**整篇读取 >400 行大文件**，在发起批量 `read_file` 之前**先停一步**调用只读 `list_modules(workspace_path)`（纯本地读元数据，零 LLM 费用）：
+  1. **已初始化**：**禁止**在主会话连续整篇 `read_file` 把大批源码灌入主上下文；改由 `ask_module` 或 `ask_modules_parallel` 将核查清单或问题分派给对应模块专家在外部并行消化，仅回收结论、`相对路径` 与可检索锚点（符号名、选择器、DOM ID 或配置键）；若回答列出 `跨模块线索`，继续用 `ask_modules_parallel` 并发追查关联模块。
+  2. **未初始化**：不要静默初始化；先向用户确认是否通过 `codescope-init` 技能为该仓库建立分片，或在用户拒绝/仓库较小时改用 `grep_search` 与按行切片读取。
 
 ## 4. 源码切片核实与修改纪律
 

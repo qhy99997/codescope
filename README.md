@@ -2,7 +2,7 @@
 
 CodeScope 是一个自包含的本地 Antigravity 插件，面向中大型代码仓库提供三层协同代码理解能力与独立本地网页观测面板：
 
-- **宏观模块专家（`codescope_experts` MCP）**：按业务目录自动将仓库划分为模块专家分片（默认目标 `180,000` tokens、上限 `260,000` tokens），通过 4 层冷热稳定提示词布局（固定 System Prompt → 模块冷区 → 共享底座 → 模块热区）最大化服务端前缀缓存命中率，并以无状态单轮并发方式回答跨模块业务问题。
+- **宏观模块专家（`codescope_experts` MCP）**：按业务目录自动将仓库划分为模块专家分片（默认目标 `180,000` tokens、上限 `260,000` tokens），采用**冻结基线 + 末尾增量 Diff** 的 4 层前缀稳定布局（固定 System Prompt → 冻结模块基线 → 冻结共享底座 → 增量 Diff / 新增与删除清单），最大化服务端前缀缓存命中率；支持 Git 仓库 `git diff -W`（超长自动降级 `-U N`）与非 Git 目录本地快照 `difflib` 统一计算、超阈值自动刷新基线，并保留传统冷热迁移切换开关。
 - **内置精确检索（`grep_search`）**：打包独立 `bin/rg.exe`（并保留 `PATH rg` 与纯 Python 正则降级链），既供主会话调用，也作为模块专家内部的只读搜索工具（最多 2 轮）。
 - **符号级 LSP 导航（`codescope_lsp` MCP）**：集成开源 `oraios/serena`，提供跨文件定义跳转与全量引用追踪。
 - **独立本地网页管理面板（`http://127.0.0.1:18765`）**：纯标准库 HTTP 服务提供的离线单页应用，实时观测 Token 消耗、前缀缓存命中率、分阶段请求耗时与分片水位，并支持在线热改配置与 API 连通性测试。
@@ -33,7 +33,7 @@ codescope/
 1. **配置 API 参数**：
    - 运行 `bin\open-dashboard.cmd` 或在浏览器打开 `http://127.0.0.1:18765`。
    - 进入 **Settings** 页面配置 OpenAI 兼容接口的 `base_url`、`api_key`、`model`，点击 **Ping API** 验证连通性。
-   - 也可通过环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` 分片与检索参数。
+   - 也可通过环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` / `context` / `scanner` 参数。
 
 2. **显式初始化工作区分片（防打扰机制）**：
    - 作为全局插件，日常聊天、通用问答、非代码目录与小规模单文件任务不会触发扫描或调用外部模型；`list_modules` 仅作只读检查，`ask_module` / `ask_modules_parallel` 不会静默初始化未分片目录。

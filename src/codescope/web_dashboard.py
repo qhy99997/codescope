@@ -45,6 +45,11 @@ from codescope.sharder import (
     list_persisted_shard_plans,
     save_shard_plan,
 )
+from codescope.snapshot import (
+    ensure_baseline_snapshot,
+    load_baseline_snapshot,
+    prepare_workspace_context,
+)
 from codescope.telemetry import RequestTelemetry, TelemetryStore
 
 logger = logging.getLogger("codescope.dashboard")
@@ -152,13 +157,25 @@ def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tup
         ws_path = Path(ws)
         if ws_path.is_dir():
             try:
-                scan = scan_workspace(ws_path)
-                shard_rows = inspect_workspace_shards(plan, scan)
+                ws_cfg = load_config(data_dir=data_dir, workspace_path=ws_path, apply_env=True)
+                scan = scan_workspace(ws_path, ignore_globs=ws_cfg.scanner.ignore_globs)
+                snapshot = (
+                    load_baseline_snapshot(ws_path, data_dir=data_dir)
+                    if ws_cfg.context.update_mode == "diff_overlay"
+                    else None
+                )
+                if snapshot is not None and snapshot.baseline_mtime_ns != plan.baseline_mtime_ns:
+                    snapshot = None
+                shard_rows = inspect_workspace_shards(
+                    plan, scan, context_cfg=ws_cfg.context, snapshot=snapshot
+                )
                 shards_by_ws[ws] = {
                     "workspace_path": ws,
                     "repo_hash": plan.repo_hash,
                     "created_at": plan.created_at,
                     "baseline_mtime_ns": plan.baseline_mtime_ns,
+                    "update_mode": "diff_overlay" if snapshot is not None else "cold_hot",
+                    "has_git_baseline": bool(snapshot and snapshot.baseline_git_commit),
                     "target_tokens": plan.target_tokens,
                     "max_tokens": plan.max_tokens,
                     "shared_base_max_tokens": plan.shared_base_max_tokens,
@@ -496,6 +513,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 cfg.sharding,
                 data_dir=self.server.data_dir,
                 refresh=True,
+                ignore_globs=cfg.scanner.ignore_globs,
             )
             summaries_updated = 0
             if bool(body.get("generate_summaries", False)) and cfg.api.api_key:
@@ -504,7 +522,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 )
                 if summaries_updated:
                     save_shard_plan(plan, data_dir=self.server.data_dir)
-            shard_rows = inspect_workspace_shards(plan, scan)
+            snapshot = (
+                ensure_baseline_snapshot(ws_dir, plan, scan, data_dir=self.server.data_dir, force_rebuild=True)
+                if cfg.context.update_mode == "diff_overlay"
+                else None
+            )
+            shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
             self._send_json(
                 {
                     "ok": True,
@@ -562,8 +585,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 cfg.sharding,
                 data_dir=self.server.data_dir,
                 refresh=False,
+                ignore_globs=cfg.scanner.ignore_globs,
             )
-            dirty = get_git_dirty_files(ws_dir)
+            plan, snapshot, _, rebase_reason = prepare_workspace_context(
+                ws_dir,
+                plan,
+                scan,
+                cfg,
+                data_dir=self.server.data_dir,
+                module_ids=[module_id],
+                allow_auto_rebase=True,
+            )
+            dirty = None if snapshot is not None else get_git_dirty_files(ws_dir)
             try:
                 ans = asyncio.run(
                     ask_module_async(
@@ -576,6 +609,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         enable_rg=enable_rg,
                         dashboard_url=self.server.dashboard_url,
                         dirty_files=dirty,
+                        snapshot=snapshot,
+                        auto_rebase_reason=rebase_reason,
                     )
                 )
             except KeyError as exc:

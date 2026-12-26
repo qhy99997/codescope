@@ -24,6 +24,7 @@ from codescope.grep_engine import grep_search
 from codescope.prompt_builder import AssembledPrompt, assemble_module_prompt
 from codescope.scanner import ScanResult
 from codescope.sharder import ShardPlan, ShardSpec, resolve_shard_files
+from codescope.snapshot import BaselineSnapshot
 from codescope.telemetry import RequestTelemetry, TelemetryStore, compute_cost_metrics
 
 RG_TOOL_DEFINITION: dict[str, Any] = {
@@ -179,10 +180,19 @@ async def list_models_async(config: CodeScopeConfig) -> dict[str, Any]:
         }
 
 
-def _format_answer_footer(answer: ExpertAnswer, model: str) -> str:
+def _format_answer_footer(
+    answer: ExpertAnswer,
+    model: str,
+    *,
+    update_mode: str = "cold_hot",
+    diff_engine: str = "cold_hot",
+    auto_rebase_reason: str = "",
+) -> str:
     hit_pct = answer.cache_hit_rate * 100.0
+    mode_tag = f"diff_overlay({diff_engine})" if update_mode == "diff_overlay" else "cold_hot"
+    rebase_tag = f" | auto_rebased=({auto_rebase_reason})" if auto_rebase_reason else ""
     stats = (
-        f"[CodeScope Stats] module={answer.module_id} | model={model} | "
+        f"[CodeScope Stats] module={answer.module_id} | model={model} | mode={mode_tag}{rebase_tag} | "
         f"tokens=prompt({answer.prompt_tokens})/cached({answer.cached_tokens}, {hit_pct:.1f}%)/out({answer.completion_tokens}) | "
         f"timing=assemble({answer.assemble_ms:.1f}ms)+llm({answer.llm_ms:.1f}ms)+rg({answer.rg_ms:.1f}ms)={answer.total_ms:.1f}ms | "
         f"rounds={answer.tool_rounds} | "
@@ -343,6 +353,8 @@ async def ask_module_async(
     enable_rg: bool = True,
     dashboard_url: str | None = None,
     dirty_files: set[str] | None = None,
+    snapshot: BaselineSnapshot | None = None,
+    auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
 ) -> ExpertAnswer:
     """Ask a single module expert with 4-layer prefix stability, optional rg loop, and telemetry."""
@@ -354,6 +366,8 @@ async def ask_module_async(
         question,
         dirty_files=dirty_files,
         max_tokens=config.sharding.max_tokens,
+        context_cfg=config.context,
+        snapshot=snapshot,
     )
 
     if not config.api.api_key:
@@ -575,7 +589,10 @@ async def ask_module_async(
             saved_cost=saved_cost,
             currency=config.pricing.currency,
         )
-        answer.text = f"{final_content}{_format_answer_footer(answer, config.api.model)}"
+        answer.text = (
+            f"{final_content}"
+            f"{_format_answer_footer(answer, config.api.model, update_mode=assembled.update_mode, diff_engine=assembled.diff_engine, auto_rebase_reason=auto_rebase_reason)}"
+        )
         return answer
     except Exception as exc:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
@@ -629,6 +646,8 @@ async def ask_modules_parallel_async(
     enable_rg: bool = True,
     dashboard_url: str | None = None,
     dirty_files: set[str] | None = None,
+    snapshot: BaselineSnapshot | None = None,
+    auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
 ) -> list[ExpertAnswer]:
     """Run multiple stateless module expert questions with bounded concurrency."""
@@ -658,6 +677,8 @@ async def ask_modules_parallel_async(
                     enable_rg=enable_rg,
                     dashboard_url=dashboard_url,
                     dirty_files=dirty_files,
+                    snapshot=snapshot,
+                    auto_rebase_reason=auto_rebase_reason,
                     http_client=client,
                 )
             except KeyError as exc:
@@ -683,6 +704,7 @@ async def probe_module_cache_async(
     config: CodeScopeConfig,
     telemetry: TelemetryStore,
     dirty_files: set[str] | None = None,
+    snapshot: BaselineSnapshot | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> ExpertAnswer:
     """Send a minimal keep-alive probe using the exact 4-layer prefix & tool schema to test/refresh cache."""
@@ -694,6 +716,8 @@ async def probe_module_cache_async(
         "Reply with OK only.",
         dirty_files=dirty_files,
         max_tokens=config.sharding.max_tokens,
+        context_cfg=config.context,
+        snapshot=snapshot,
     )
     if not config.api.api_key:
         return ExpertAnswer(module_id=module_id, ok=False, text="", error_message="API key not configured")

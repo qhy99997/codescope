@@ -1238,6 +1238,57 @@
             </div>
           </details>
 
+          <!-- Disclosure Group 1b: Context Update & Auto-Rebase -->
+          <details class="disclosure">
+            <summary>
+              <span class="disc-left">
+                <svg class="chevron" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>上下文更新与自动刷新基线</span>
+              </span>
+              <span class="disc-summary" id="sum-context"></span>
+            </summary>
+            <div class="disc-body" style="padding:0;">
+              <div class="setting-row">
+                <div class="setting-label"><strong>代码变更更新模式</strong><span class="muted">冻结基线 + 增量 Diff 可将缓存命中保持在 99%+（无 Git 自动用本地快照算 diff）</span></div>
+                <div class="setting-control" style="max-width:240px;">
+                  <select id="cfg-ctx-mode">
+                    <option value="diff_overlay">冻结基线 + 增量 Diff（推荐）</option>
+                    <option value="cold_hot">冷热迁移（传统单副本）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label"><strong>Diff 上下文模式</strong><span class="muted">函数级 (-W) 可给模型完整函数体，单文件超长时自动降级为固定行数 (-U)</span></div>
+                <div class="setting-control" style="max-width:240px;">
+                  <select id="cfg-diff-mode">
+                    <option value="function">函数级上下文 (-W)</option>
+                    <option value="unified">固定行数 (-U N)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label"><strong>固定上下文行数 (-U) / 函数上下文上限（行）</strong><span class="muted">单文件 -W diff 超过上限行数时自动降级为 -U N（默认 5 / 300）</span></div>
+                <div class="setting-control" style="max-width:240px;">
+                  <input type="number" id="cfg-diff-u" min="1" max="20" step="1" />
+                  <span class="muted">/</span>
+                  <input type="number" id="cfg-diff-max-fn" min="50" max="2000" step="50" />
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label"><strong>超阈值自动刷新基线（压实）</strong><span class="muted">累计 Diff 过大时自动重建冻结基线回归干净单副本</span></div>
+                <label class="switch"><input type="checkbox" id="cfg-rebase-enabled" /><span class="slider"></span></label>
+              </div>
+              <div class="setting-row">
+                <div class="setting-label"><strong>自动刷新阈值（最大 Tokens / 最大占比）</strong><span class="muted">任一超线即触发重建；填 0 表示关闭该项判定（默认 20000 / 0.15）</span></div>
+                <div class="setting-control" style="max-width:260px;">
+                  <input type="number" id="cfg-rebase-tokens" min="0" max="200000" step="1000" />
+                  <span class="muted">/</span>
+                  <input type="number" id="cfg-rebase-ratio" min="0" max="0.8" step="0.05" style="max-width:100px;" />
+                </div>
+              </div>
+            </div>
+          </details>
+
           <!-- Disclosure Group 2: Adaptive Keep-Alive & Sleep -->
           <details class="disclosure">
             <summary>
@@ -1937,11 +1988,15 @@
       }
 
       const sharedFiles = info.shared_base_files || [];
+      const isDiffMode = (info.update_mode || '') === 'diff_overlay';
+      const modeBadge = isDiffMode
+        ? `<span class="pill pill-green">${info.has_git_baseline ? '冻结基线 + Git Diff' : '冻结基线 + 快照 Diff'}</span>`
+        : '<span class="pill pill-muted">冷热迁移模式</span>';
       meta.style.display = 'block';
       meta.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <div class="mono" style="font-weight:600;font-size:13.5px;">${esc(info.workspace_path)}</div>
+            <div class="row" style="gap:8px;"><span class="mono" style="font-weight:600;font-size:13.5px;">${esc(info.workspace_path)}</span>${modeBadge}</div>
             <div class="muted">基线 ${esc(fmtLocal(info.created_at))} · ${fmtNum(info.total_files)} 文件 · ${fmtCompact(info.total_tokens)} tok · 目标 ${fmtCompact(info.target_tokens)} / 上限 ${fmtCompact(info.max_tokens)}</div>
           </div>
           ${info.missing_on_disk ? '<span class="pill pill-red">目录不存在</span>' : ''}
@@ -1958,18 +2013,24 @@
         const cap = Math.max(sh.max_tokens || info.max_tokens || 260000, sh.total_tokens || 1, 1);
         const wc = ((sh.cold_tokens||0)/cap)*100, ws = ((sh.shared_base_tokens||0)/cap)*100, wh = ((sh.hot_tokens||0)/cap)*100;
         const tp = Math.min(100, ((sh.target_tokens||info.target_tokens||180000)/cap)*100);
-        const dotCls = sh.over_budget ? 'err' : (sh.over_target ? 'warn' : '');
+        const dotCls = sh.over_budget ? 'err' : ((sh.over_target || sh.needs_rebase) ? 'warn' : '');
         const hotFiles = sh.hot_files || [];
         const coldPreview = sh.cold_files_preview || [];
+        const shDiffMode = sh.update_mode === 'diff_overlay';
+        const l4Name = shDiffMode ? 'Diff' : 'Hot';
+        const diffMeta = shDiffMode
+          ? `Diff ${fmtCompact(sh.diff_tokens || 0)} (${((sh.diff_ratio || 0) * 100).toFixed(1)}%)${sh.needs_rebase ? ' · 达刷新阈值' : ''}`
+          : `冷 ${sh.cold_file_count} / 热 ${sh.hot_file_count}`;
+        const statusTag = st => st === 'added' ? '[+A] ' : (st === 'deleted' ? '[-D] ' : (st === 'modified' ? '[M] ' : ''));
 
         return `
           <div class="card stack" style="gap:10px;">
             <div class="row" style="justify-content:space-between;">
-              <span class="row" style="gap:7px;"><span class="dot ${dotCls}"></span><strong class="mono" style="font-size:15px;">${esc(sh.module_id)}</strong></span>
+              <span class="row" style="gap:7px;"><span class="dot ${dotCls}"></span><strong class="mono" style="font-size:15px;">${esc(sh.module_id)}</strong>${sh.needs_rebase ? '<span class="pill pill-orange">待刷新基线</span>' : ''}</span>
               <span class="mono muted">${fmtCompact(sh.total_tokens)} / ${fmtCompact(sh.target_tokens)}</span>
             </div>
             <div class="muted" style="color:var(--text-secondary);min-height:18px;">${esc(sh.summary || '')}</div>
-            <div class="seg-bar" title="Cold ${fmtNum(sh.cold_tokens)} / Shared ${fmtNum(sh.shared_base_tokens)} / Hot ${fmtNum(sh.hot_tokens)}">
+            <div class="seg-bar" title="Cold ${fmtNum(sh.cold_tokens)} / Shared ${fmtNum(sh.shared_base_tokens)} / ${l4Name} ${fmtNum(sh.hot_tokens)}">
               <div class="s-cold" style="width:${wc.toFixed(2)}%"></div>
               <div class="s-shared" style="width:${ws.toFixed(2)}%"></div>
               <div class="s-hot" style="width:${wh.toFixed(2)}%"></div>
@@ -1977,12 +2038,12 @@
             </div>
             <details style="border-top:1px solid var(--hairline);padding-top:8px;">
               <summary class="row" style="justify-content:space-between;cursor:pointer;list-style:none;font-size:12px;color:var(--text-secondary);">
-                <span>${sh.file_count} 文件（冷 ${sh.cold_file_count} / 热 ${sh.hot_file_count}）· 展开详情</span>
+                <span>${sh.file_count} 文件（${diffMeta}）· 展开详情</span>
                 <button class="sm subtle btn-sh-ask" data-ws="${esc(info.workspace_path)}" data-mod="${esc(sh.module_id)}" type="button">试问</button>
               </summary>
               <div style="margin-top:10px;">
                 <div class="muted mono" style="margin-bottom:8px;">globs: ${esc((sh.globs||[]).join(', '))}</div>
-                ${hotFiles.length ? `<div class="muted" style="color:var(--orange);font-weight:600;">热区文件 (${hotFiles.length})</div><div class="file-list">${hotFiles.map(f => `<div class="file-row hot"><span>${esc(f.path)}</span><span>${fmtNum(f.tokens)}</span></div>`).join('')}</div>` : '<div class="muted">热区无修改文件</div>'}
+                ${hotFiles.length ? `<div class="muted" style="color:var(--orange);font-weight:600;">${shDiffMode ? 'Layer 4 变更文件' : '热区文件'} (${hotFiles.length})</div><div class="file-list">${hotFiles.map(f => `<div class="file-row hot"><span>${esc(statusTag(f.status) + f.path)}</span><span>${fmtNum(f.tokens)}</span></div>`).join('')}</div>` : `<div class="muted">${shDiffMode ? '相对基线无变更' : '热区无修改文件'}</div>`}
                 ${coldPreview.length ? `<div class="muted" style="margin-top:8px;font-weight:600;">冷区主要文件 Top ${coldPreview.length}</div><div class="file-list">${coldPreview.map(f => `<div class="file-row"><span>${esc(f.path)}</span><span>${fmtNum(f.tokens)}</span></div>`).join('')}</div>` : ''}
               </div>
             </details>
@@ -2130,6 +2191,14 @@
       document.getElementById('err-token-range').classList.toggle('show', bad);
       document.getElementById('sum-sharding').textContent =
         `${fmtCompact(t)} / ${fmtCompact(m)} · 并发 ${document.getElementById('cfg-concurrency').value} · rg ${document.getElementById('cfg-enable-rg').checked ? document.getElementById('cfg-tool-rounds').value + '轮' : '关'}`;
+      const ctxMode = document.getElementById('cfg-ctx-mode').value;
+      const diffMode = document.getElementById('cfg-diff-mode').value;
+      const rbOn = document.getElementById('cfg-rebase-enabled').checked;
+      const rbTok = Number(document.getElementById('cfg-rebase-tokens').value);
+      const rbRatio = Number(document.getElementById('cfg-rebase-ratio').value);
+      document.getElementById('sum-context').textContent = ctxMode === 'diff_overlay'
+        ? `Diff Overlay (${diffMode === 'function' ? '-W/' + document.getElementById('cfg-diff-max-fn').value + '行' : '-U' + document.getElementById('cfg-diff-u').value}) · 自动刷新 ${rbOn ? (fmtCompact(rbTok) + '/' + Math.round(rbRatio * 100) + '%') : '关'}`
+        : '冷热迁移（传统单副本）';
       document.getElementById('sum-keepalive').textContent =
         `${document.getElementById('cfg-ka-init').value}m (+${document.getElementById('cfg-ka-up').value}/-${document.getElementById('cfg-ka-down').value}) · 单专家 ${document.getElementById('cfg-ka-max-ref').value}次/${document.getElementById('cfg-ka-exp-sleep').value}m · 全局 ${document.getElementById('cfg-ka-global-sleep').value}m`;
       const maxOut = Number(document.getElementById('cfg-max-out').value);
@@ -2165,6 +2234,15 @@
       document.getElementById('cfg-enable-rg').checked = Boolean(cfg.expert?.enable_internal_rg ?? true);
       document.getElementById('cfg-tool-rounds').value = cfg.expert?.max_tool_rounds ?? 2;
 
+      const ctx = cfg.context || {};
+      document.getElementById('cfg-ctx-mode').value = ctx.update_mode || 'diff_overlay';
+      document.getElementById('cfg-diff-mode').value = ctx.diff_context_mode || 'function';
+      document.getElementById('cfg-diff-u').value = ctx.diff_unified_lines ?? 5;
+      document.getElementById('cfg-diff-max-fn').value = ctx.diff_max_function_lines ?? 300;
+      document.getElementById('cfg-rebase-enabled').checked = Boolean(ctx.auto_rebase_enabled ?? true);
+      document.getElementById('cfg-rebase-tokens').value = ctx.auto_rebase_max_tokens ?? 20000;
+      document.getElementById('cfg-rebase-ratio').value = ctx.auto_rebase_max_ratio ?? 0.15;
+
       const k = cfg.keepalive || {};
       document.getElementById('cfg-ka-enabled').checked = Boolean(k.enabled ?? true);
       document.getElementById('cfg-ka-init').value = k.initial_minutes ?? 30;
@@ -2193,7 +2271,7 @@
       setDirty(false);
     }
 
-    document.querySelectorAll('#tab-settings input').forEach(i => {
+    document.querySelectorAll('#tab-settings input, #tab-settings select').forEach(i => {
       i.addEventListener('input', () => { updateSettingsSummaries(); setDirty(true); });
       i.addEventListener('change', () => { updateSettingsSummaries(); setDirty(true); });
     });
@@ -2260,6 +2338,15 @@
         expert: {
           enable_internal_rg: document.getElementById('cfg-enable-rg').checked,
           max_tool_rounds: Number(document.getElementById('cfg-tool-rounds').value),
+        },
+        context: {
+          update_mode: document.getElementById('cfg-ctx-mode').value,
+          diff_context_mode: document.getElementById('cfg-diff-mode').value,
+          diff_unified_lines: Number(document.getElementById('cfg-diff-u').value),
+          diff_max_function_lines: Number(document.getElementById('cfg-diff-max-fn').value),
+          auto_rebase_enabled: document.getElementById('cfg-rebase-enabled').checked,
+          auto_rebase_max_tokens: Number(document.getElementById('cfg-rebase-tokens').value),
+          auto_rebase_max_ratio: Number(document.getElementById('cfg-rebase-ratio').value),
         },
         keepalive: {
           enabled: document.getElementById('cfg-ka-enabled').checked,

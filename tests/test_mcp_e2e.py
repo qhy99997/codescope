@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -26,14 +28,23 @@ def _pick_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_mock_openai() -> tuple[ThreadingHTTPServer, str]:
+def _start_mock_openai(summary_delay_sec: float = 0.0) -> tuple[ThreadingHTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def do_POST(self) -> None:  # noqa: N802
             length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw_body = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw_body)
+            is_summary = "模块ID:" in raw_body
+            if is_summary and summary_delay_sec > 0:
+                time.sleep(summary_delay_sec)
+            reply_text = (
+                "异步生成的测试模块中文摘要。"
+                if is_summary
+                else "E2E 模块分析完成。\n\n## 跨模块线索\n- 无额外跨模块依赖"
+            )
             payload = {
                 "id": "chatcmpl-e2e",
                 "model": body.get("model", "e2e-model"),
@@ -42,7 +53,7 @@ def _start_mock_openai() -> tuple[ThreadingHTTPServer, str]:
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "E2E 模块分析完成。\n\n## 跨模块线索\n- 无额外跨模块依赖",
+                            "content": reply_text,
                         },
                     }
                 ],
@@ -75,10 +86,16 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
     data_dir = tmp_path / "e2e_data"
     (repo / "auth").mkdir(parents=True)
     (repo / "payments").mkdir(parents=True)
+    (repo / "generated").mkdir(parents=True)
     (repo / "auth" / "login.py").write_text("def login_user(user_id, session_token):\n    return 'LOGIN_OK'\n" * 160, encoding="utf-8")
     (repo / "payments" / "charge.py").write_text("def charge_card(order_id, amount_cents):\n    return 'CHARGE_OK'\n" * 160, encoding="utf-8")
+    (repo / "generated" / "huge.py").write_text("GEN_TOKEN = 1\n" * 400, encoding="utf-8")
+    (repo / ".codescope.json").write_text(
+        json.dumps({"scanner": {"ignore_globs": ["generated/**"]}}),
+        encoding="utf-8",
+    )
 
-    mock_srv, mock_base_url = _start_mock_openai()
+    mock_srv, mock_base_url = _start_mock_openai(summary_delay_sec=0.5)
     dash_port = _pick_free_port()
 
     save_config(
@@ -159,20 +176,38 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 )
                 assert "拒绝" in home_refusal
 
-                # 2. init_workspace
+                # 1d. Dry-run preview returns directory breakdown without writing shards.json
+                preview_out = _extract_text(
+                    await session.call_tool(
+                        "init_workspace",
+                        {"workspace_path": str(repo), "preview": True},
+                    )
+                )
+                assert "预览模式（未写入基线）" in preview_out
+                assert "目录 Token 分布（调参参考）" in preview_out
+                assert "generated" not in preview_out
+                assert not (data_dir / "state").exists()
+
+                # 2. init_workspace (non-blocking background summaries return before the 0.5s mock finishes)
+                t_init = time.perf_counter()
                 init_out = _extract_text(
                     await session.call_tool(
                         "init_workspace",
                         {"workspace_path": str(repo), "refresh": True, "generate_summaries": True},
                     )
                 )
+                init_elapsed = time.perf_counter() - t_init
                 assert "CodeScope 模块通讯录" in init_out
+                assert "后台异步生成" in init_out
                 assert "activate_project" in init_out
+                assert "generated" not in init_out
+                assert init_elapsed < 0.45, f"Expected non-blocking init_workspace, took {init_elapsed:.2f}s"
 
                 # 3. list_modules
                 list_out = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "auth" in list_out
                 assert "payments" in list_out
+                assert "generated" not in list_out
 
                 # 4. grep_search
                 grep_out = _extract_text(
@@ -216,13 +251,24 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "Module `auth` (OK)" in par_out
                 assert "Module `payments` (OK)" in par_out
 
-                # Confirm full tool telemetry (2 summaries + 1 ask + 2 parallel asks + 1 grep = 6) and keepalive state
-                st = httpx.get(f"{dash_url}/api/state", timeout=3.0).json()
+                # Confirm background summaries completed and full telemetry (2 summaries + 1 ask + 2 parallel asks + 1 grep = 6)
+                deadline = time.perf_counter() + 4.0
+                st: dict[str, Any] = {}
+                while time.perf_counter() < deadline:
+                    st = httpx.get(f"{dash_url}/api/state", timeout=3.0).json()
+                    if st["summary"]["by_kind"].get("summary", {}).get("requests", 0) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+
                 assert st["summary"]["total_requests"] == 6
                 assert st["summary"]["by_kind"]["ask"]["requests"] == 3
                 assert st["summary"]["by_kind"]["summary"]["requests"] == 2
                 assert st["summary"]["by_kind"]["grep"]["requests"] == 1
                 assert len(st["keepalive"]["experts"]) == 2
+
+                # Verify persisted shards.json picked up the background LLM summaries
+                list_after = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
+                assert "异步生成的测试模块中文摘要" in list_after
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()

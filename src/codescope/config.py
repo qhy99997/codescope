@@ -13,9 +13,11 @@ from typing import Any
 
 from codescope import get_data_dir, get_plugin_root
 
-_WORKSPACE_OVERRIDE_SECTIONS: frozenset[str] = frozenset({"sharding", "expert"})
+_WORKSPACE_OVERRIDE_SECTIONS: frozenset[str] = frozenset({"sharding", "expert", "scanner", "context"})
 _ALLOWED_API_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _DEFAULT_API_BASE_URL = "https://api.deepseek.com/v1"
+_VALID_UPDATE_MODES: frozenset[str] = frozenset({"diff_overlay", "cold_hot"})
+_VALID_DIFF_CONTEXT_MODES: frozenset[str] = frozenset({"function", "unified"})
 
 DEFAULT_CONFIG_DICT: dict[str, Any] = {
     "api": {
@@ -38,6 +40,18 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
     "expert": {
         "enable_internal_rg": True,
         "max_tool_rounds": 2,
+    },
+    "context": {
+        "update_mode": "diff_overlay",
+        "diff_context_mode": "function",
+        "diff_unified_lines": 5,
+        "diff_max_function_lines": 300,
+        "auto_rebase_enabled": True,
+        "auto_rebase_max_tokens": 20000,
+        "auto_rebase_max_ratio": 0.15,
+    },
+    "scanner": {
+        "ignore_globs": [],
     },
     "pricing": {
         "currency": "¥",
@@ -95,6 +109,22 @@ class ExpertConfig:
 
 
 @dataclass
+class ContextConfig:
+    update_mode: str = "diff_overlay"  # diff_overlay | cold_hot
+    diff_context_mode: str = "function"  # function (-W) | unified (-U N)
+    diff_unified_lines: int = 5
+    diff_max_function_lines: int = 300
+    auto_rebase_enabled: bool = True
+    auto_rebase_max_tokens: int = 20000
+    auto_rebase_max_ratio: float = 0.15
+
+
+@dataclass
+class ScannerConfig:
+    ignore_globs: list[str] = field(default_factory=list)
+
+
+@dataclass
 class PricingConfig:
     currency: str = "¥"
     input_per_1m: float = 2.0
@@ -128,6 +158,8 @@ class CodeScopeConfig:
     api: ApiConfig = field(default_factory=ApiConfig)
     sharding: ShardingConfig = field(default_factory=ShardingConfig)
     expert: ExpertConfig = field(default_factory=ExpertConfig)
+    context: ContextConfig = field(default_factory=ContextConfig)
+    scanner: ScannerConfig = field(default_factory=ScannerConfig)
     pricing: PricingConfig = field(default_factory=PricingConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
     keepalive: KeepAliveConfig = field(default_factory=KeepAliveConfig)
@@ -174,6 +206,32 @@ def _coerce_float(value: Any, default: float, min_val: float, max_val: float) ->
     return max(min_val, min(max_val, parsed))
 
 
+def sanitize_ignore_globs(value: Any, *, max_items: int = 200, max_len: int = 256) -> list[str]:
+    """Validate and deduplicate relative gitignore-style glob patterns (additive ignore-only)."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        pat = item.strip().replace("\\", "/")
+        if not pat or len(pat) > max_len:
+            continue
+        if pat.startswith(("#", "!", "/")):
+            continue
+        if len(pat) >= 2 and pat[1] == ":" and pat[0].isalpha():
+            continue
+        if any(seg == ".." for seg in pat.split("/")):
+            continue
+        if pat not in seen:
+            seen.add(pat)
+            cleaned.append(pat)
+            if len(cleaned) >= max_items:
+                break
+    return cleaned
+
+
 def validate_http_url(raw_url: Any) -> str:
     """Validate and normalize an HTTP(S) API base URL, raising ValueError if invalid."""
     cleaned = str(raw_url or "").strip().rstrip("/")
@@ -210,9 +268,18 @@ def normalize_config_dict(raw: dict[str, Any]) -> CodeScopeConfig:
     api_raw = merged.get("api", {})
     sharding_raw = merged.get("sharding", {})
     expert_raw = merged.get("expert", {})
+    context_raw = merged.get("context", {})
+    scanner_raw = merged.get("scanner", {})
     pricing_raw = merged.get("pricing", {})
     dashboard_raw = merged.get("dashboard", {})
     keepalive_raw = merged.get("keepalive", {})
+
+    update_mode = str(context_raw.get("update_mode", "diff_overlay")).strip().lower()
+    if update_mode not in _VALID_UPDATE_MODES:
+        update_mode = "diff_overlay"
+    diff_context_mode = str(context_raw.get("diff_context_mode", "function")).strip().lower()
+    if diff_context_mode not in _VALID_DIFF_CONTEXT_MODES:
+        diff_context_mode = "function"
 
     ka_min = _coerce_int(keepalive_raw.get("min_minutes"), 5, 1, 60)
     ka_max = _coerce_int(keepalive_raw.get("max_minutes"), 120, max(10, ka_min), 360)
@@ -252,6 +319,18 @@ def normalize_config_dict(raw: dict[str, Any]) -> CodeScopeConfig:
         expert=ExpertConfig(
             enable_internal_rg=_coerce_bool(expert_raw.get("enable_internal_rg"), True),
             max_tool_rounds=_coerce_int(expert_raw.get("max_tool_rounds"), 2, 0, 5),
+        ),
+        context=ContextConfig(
+            update_mode=update_mode,
+            diff_context_mode=diff_context_mode,
+            diff_unified_lines=_coerce_int(context_raw.get("diff_unified_lines"), 5, 1, 20),
+            diff_max_function_lines=_coerce_int(context_raw.get("diff_max_function_lines"), 300, 50, 2000),
+            auto_rebase_enabled=_coerce_bool(context_raw.get("auto_rebase_enabled"), True),
+            auto_rebase_max_tokens=_coerce_int(context_raw.get("auto_rebase_max_tokens"), 20000, 0, 200_000),
+            auto_rebase_max_ratio=_coerce_float(context_raw.get("auto_rebase_max_ratio"), 0.15, 0.0, 0.8),
+        ),
+        scanner=ScannerConfig(
+            ignore_globs=sanitize_ignore_globs(scanner_raw.get("ignore_globs")),
         ),
         pricing=PricingConfig(
             currency=str(pricing_raw.get("currency", "¥")).strip() or "¥",
@@ -363,6 +442,12 @@ def load_config(
                             if k in _WORKSPACE_OVERRIDE_SECTIONS and isinstance(v, dict)
                         }
                         if safe_ws:
+                            ws_scanner = safe_ws.get("scanner")
+                            if isinstance(ws_scanner, dict) and isinstance(ws_scanner.get("ignore_globs"), list):
+                                base_globs = sanitize_ignore_globs(raw.get("scanner", {}).get("ignore_globs"))
+                                extra_globs = sanitize_ignore_globs(ws_scanner.get("ignore_globs"))
+                                safe_ws = copy.deepcopy(safe_ws)
+                                safe_ws["scanner"]["ignore_globs"] = sanitize_ignore_globs(base_globs + extra_globs)
                             raw = _deep_merge(raw, safe_ws)
             except Exception:
                 pass

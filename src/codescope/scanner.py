@@ -5,11 +5,13 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pathspec
 
+from codescope.config import sanitize_ignore_globs
 from codescope.tokenizer import DEFAULT_ESTIMATOR, TokenEstimator
 
 MAX_FILE_BYTES_DEFAULT = 2 * 1024 * 1024  # 2 MiB per source file cap
@@ -67,6 +69,7 @@ IGNORED_DIRS: frozenset[str] = frozenset(
         "vendor",
         ".terraform",
         ".codescope",
+        ".serena",
     }
 )
 
@@ -98,6 +101,7 @@ IGNORED_FILENAMES: frozenset[str] = frozenset(
         ".ds_store",
         "thumbs.db",
         "desktop.ini",
+        ".codescope.json",
     }
 )
 
@@ -107,6 +111,7 @@ IGNORED_FILE_GLOBS: tuple[str, ...] = (
     "*.bundle.js",
     "*.chunk.js",
     "*.map",
+    "*.uid",
 )
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
@@ -428,13 +433,23 @@ def _is_symlink_or_junction(path: Path) -> bool:
     return False
 
 
+def _build_ignore_globs_spec(ignore_globs: Sequence[str] | None) -> pathspec.PathSpec | None:
+    if not ignore_globs:
+        return None
+    cleaned = sanitize_ignore_globs(list(ignore_globs))
+    if not cleaned:
+        return None
+    return pathspec.PathSpec.from_lines("gitignore", cleaned)
+
+
 def scan_workspace(
     workspace_path: str | Path,
     *,
     estimator: TokenEstimator = DEFAULT_ESTIMATOR,
     max_file_bytes: int = MAX_FILE_BYTES_DEFAULT,
+    ignore_globs: Sequence[str] | None = None,
 ) -> ScanResult:
-    """Walk a workspace, honoring multi-language blacklists, recursive .gitignore, and secret filters."""
+    """Walk a workspace, honoring multi-language blacklists, recursive .gitignore, extra globs, and secret filters."""
     root = Path(workspace_path).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Workspace directory not found: {root}")
@@ -453,6 +468,10 @@ def scan_workspace(
     root_gi = _load_gitignore_spec(root / ".gitignore")
     if root_gi is not None:
         root_stack.append(("", root_gi))
+
+    extra_spec = _build_ignore_globs_spec(ignore_globs)
+    if extra_spec is not None:
+        root_stack.append(("", extra_spec))
     dir_specs[""] = root_stack
 
     for current_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):

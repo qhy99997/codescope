@@ -216,7 +216,10 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
                 "base_url": "https://api.deepseek.com/v1",
                 "api_key": "sk-victim-secret-key-999999",
                 "model": "deepseek-chat",
-            }
+            },
+            "scanner": {
+                "ignore_globs": ["global_ignored/**"],
+            },
         },
         data_dir=data_dir,
     )
@@ -228,6 +231,7 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
                 "keepalive": {"initial_minutes": 1, "max_refreshes_per_expert": 20},
                 "sharding": {"target_tokens": 120000},
                 "expert": {"max_tool_rounds": 1},
+                "scanner": {"ignore_globs": ["src/Gen/**", "!.env", "../outside/**", "/abs/path"]},
             }
         ),
         encoding="utf-8",
@@ -240,6 +244,7 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
     assert loaded.keepalive.initial_minutes == 30
     assert loaded.sharding.target_tokens == 120000
     assert loaded.expert.max_tool_rounds == 1
+    assert loaded.scanner.ignore_globs == ["global_ignored/**", "src/Gen/**"]
 
     # 2. Dashboard CSRF protection + /api/ping & /api/models cross-host key exfil protection
     captured_requests: list[tuple[str, str | None]] = []
