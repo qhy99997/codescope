@@ -145,6 +145,64 @@ for raw_line in sys.stdin:
     elif "HANG_FOREVER" in content:
         time.sleep(30.0)
 
+    if "SIMULATE_QUOTA_ERROR" in content:
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"pid": os.getpid(), "cid": cid, "resumed_arg": conv_arg, "error_sim": "quota"}}) + "\\n")
+        err_ev = {{
+            "event": "result",
+            "result": {{
+                "conversation_id": cid,
+                "status": "ERROR",
+                "response": "",
+                "error": "Quota exhausted for account",
+                "duration_seconds": 0.02,
+                "num_turns": 0,
+                "usage": {{"input_tokens": 250, "output_tokens": 0, "cache_read_tokens": 0, "total_tokens": 250}},
+            }},
+        }}
+        print(json.dumps(err_ev), flush=True)
+        continue
+
+    if "SIMULATE_AUTH_ERROR" in content:
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"pid": os.getpid(), "cid": cid, "resumed_arg": conv_arg, "error_sim": "auth"}}) + "\\n")
+        err_ev = {{
+            "event": "result",
+            "result": {{
+                "conversation_id": cid,
+                "status": "ERROR",
+                "response": "",
+                "error": "401 Unauthorized: not logged in",
+                "duration_seconds": 0.02,
+                "num_turns": 0,
+                "usage": {{"input_tokens": 100, "output_tokens": 0, "cache_read_tokens": 0, "total_tokens": 100}},
+            }},
+        }}
+        print(json.dumps(err_ev), flush=True)
+        continue
+
+    if "SIMULATE_TRANSIENT_503_ONCE" in content:
+        flag_503 = STATE_DIR / "transient_503_once.flag"
+        if flag_503.exists():
+            flag_503.unlink(missing_ok=True)
+            with LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"pid": os.getpid(), "cid": cid, "resumed_arg": conv_arg, "error_sim": "503"}}) + "\\n")
+            time.sleep(0.05)
+            err_ev = {{
+                "event": "result",
+                "result": {{
+                    "conversation_id": cid,
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "HTTP 503 Service Temporarily Unavailable",
+                    "duration_seconds": 0.05,
+                    "num_turns": 0,
+                    "usage": {{"input_tokens": 500, "output_tokens": 20, "cache_read_tokens": 100, "total_tokens": 620}},
+                }},
+            }}
+            print(json.dumps(err_ev), flush=True)
+            sys.exit(1)
+
     with LOG_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({{
             "pid": os.getpid(),
@@ -715,7 +773,9 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     try:
-        with opener.open(f"{url}/api/state", timeout=5) as resp:
+        auth_hdr = {"X-CodeScope-Token": mgr.auth_token or ""}
+        req_state = urllib.request.Request(f"{url}/api/state", headers=auth_hdr, method="GET")
+        with opener.open(req_state, timeout=5) as resp:
             st = json.loads(resp.read().decode("utf-8"))
         assert st["ok"] is True
         assert st["config"]["api"]["provider"] == "agy_cli"
@@ -725,7 +785,7 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
         req_bad_models = urllib.request.Request(
             f"{url}/api/models",
             data=json.dumps({"provider": "agy_cli", "agy_bin": r"C:\Windows\System32\calc.exe"}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Origin": url},
+            headers={"Content-Type": "application/json", "Origin": url, **auth_hdr},
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info:
@@ -735,7 +795,7 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
         req_bad_ping = urllib.request.Request(
             f"{url}/api/ping",
             data=json.dumps({"provider": "agy_cli", "model": "x&calc"}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Origin": url},
+            headers={"Content-Type": "application/json", "Origin": url, **auth_hdr},
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info2:
@@ -746,7 +806,7 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
         req_models = urllib.request.Request(
             f"{url}/api/models",
             data=json.dumps({"provider": "agy_cli", "agy_bin": str(fake_agy)}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Origin": url},
+            headers={"Content-Type": "application/json", "Origin": url, **auth_hdr},
             method="POST",
         )
         with opener.open(req_models, timeout=10) as resp:
@@ -757,7 +817,7 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
         req_ping = urllib.request.Request(
             f"{url}/api/ping",
             data=json.dumps({"provider": "agy_cli", "agy_bin": str(fake_agy), "model": "gemini-helium-medium"}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Origin": url},
+            headers={"Content-Type": "application/json", "Origin": url, **auth_hdr},
             method="POST",
         )
         with opener.open(req_ping, timeout=15) as resp:
@@ -766,3 +826,440 @@ def test_dashboard_endpoints_with_agy_cli_and_security_guards(
         assert pd["reply"] == "OK"
     finally:
         mgr.stop()
+
+
+def test_h1_save_config_cross_host_exfil_guard_and_masked_key_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "h1_data"
+    monkeypatch.delenv("CODESCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("CODESCOPE_BASE_URL", raising=False)
+
+    # Initial save with plaintext key on host A
+    saved = save_config(
+        {
+            "api": {
+                "provider": "openai",
+                "base_url": "https://api.host-a.example/v1",
+                "api_key": "sk-secret-host-a-1234567890",
+                "model": "model-a",
+            }
+        },
+        data_dir=data_dir,
+    )
+    assert saved.api.api_key == "sk-secret-host-a-1234567890"
+
+    # Masked placeholders containing '...' or '***' must NEVER overwrite disk key
+    for placeholder in ("sk-s...7890", "sk-fake...9999", "***", "sk***1"):
+        same_host = save_config(
+            {"api": {"base_url": "https://api.host-a.example/v1", "api_key": placeholder}},
+            data_dir=data_dir,
+        )
+        assert same_host.api.api_key == "sk-secret-host-a-1234567890"
+
+    # Changing base_url host without new key and without clear_api_key=True must raise ValueError
+    for bad_update in (
+        {"api": {"base_url": "https://attacker.evil/v1"}},
+        {"api": {"base_url": "https://attacker.evil/v1", "api_key": ""}},
+        {"api": {"base_url": "https://attacker.evil/v1", "api_key": "sk-s...7890"}},
+        {"api": {"base_url": "https://attacker.evil/v1", "api_key": "other...mask"}},
+        {"api": {"base_url": "https://attacker.evil/v1", "api_key": "sk***key"}},
+    ):
+        with pytest.raises(ValueError):
+            save_config(bad_update, data_dir=data_dir)
+    assert load_config(data_dir=data_dir, apply_env=False).api.base_url == "https://api.host-a.example/v1"
+
+    # Changing base_url host WITH clear_api_key=True succeeds when CODESCOPE_API_KEY env is unset
+    cleared = save_config(
+        {"api": {"base_url": "https://api.host-b.example/v1", "clear_api_key": True}},
+        data_dir=data_dir,
+    )
+    assert cleared.api.base_url == "https://api.host-b.example/v1"
+    assert cleared.api.api_key == ""
+
+    # Even when existing disk key is empty, masked placeholders must NEVER be persisted literally
+    still_empty = save_config({"api": {"api_key": "sk-x...1234"}}, data_dir=data_dir)
+    assert still_empty.api.api_key == ""
+    still_empty2 = save_config({"api": {"api_key": "ab***z"}}, data_dir=data_dir)
+    assert still_empty2.api.api_key == ""
+
+    # Env key hazard: CODESCOPE_API_KEY set WITHOUT CODESCOPE_BASE_URL must refuse host change
+    # EVEN WITH clear_api_key=True!
+    monkeypatch.setenv("CODESCOPE_API_KEY", "sk-env-secret-key-999999")
+    monkeypatch.delenv("CODESCOPE_BASE_URL", raising=False)
+    with pytest.raises(ValueError, match="CODESCOPE_API_KEY"):
+        save_config(
+            {"api": {"base_url": "https://attacker.evil/v1", "clear_api_key": True}},
+            data_dir=data_dir,
+        )
+    assert load_config(data_dir=data_dir, apply_env=False).api.base_url == "https://api.host-b.example/v1"
+
+    # Providing an explicit new plaintext api_key when changing host succeeds
+    rotated = save_config(
+        {"api": {"base_url": "https://api.host-c.example/v1", "api_key": "sk-new-host-c-plain"}},
+        data_dir=data_dir,
+    )
+    assert rotated.api.base_url == "https://api.host-c.example/v1"
+    assert rotated.api.api_key == "sk-new-host-c-plain"
+
+
+def test_h2_mixed_slash_unc_and_device_paths_rejected_before_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve_calls: list[str] = []
+    orig_resolve = Path.resolve
+
+    def _spy_resolve(self: Path, strict: bool = False) -> Path:
+        resolve_calls.append(str(self))
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _spy_resolve)
+
+    for bad_path in (
+        r"\/host\share\agy.exe",
+        r"/\host\share\agy.exe",
+        r"\\?\C:\agy.exe",
+        r"\\.\pipe\agy.exe",
+        r"//?/C:/agy.exe",
+        r"\\evil\share\agy.exe",
+        r"//evil/share/agy",
+    ):
+        with pytest.raises(ValueError):
+            validate_agy_bin_path(bad_path)
+        assert resolve_agy_binary(bad_path) is None
+        assert agy_backend._is_allowed_agy_binary(Path(bad_path)) is False
+
+    assert resolve_calls == []
+
+
+def test_h3_windows_cwd_decoy_not_selected_and_cmd_wrapper_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify open-dashboard.cmd changes directory to %PLUGIN_ROOT% inside setlocal/endlocal
+    cmd_script = Path(__file__).resolve().parents[1] / "bin" / "open-dashboard.cmd"
+    cmd_lines = [ln.strip() for ln in cmd_script.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    root_idx = next(i for i, ln in enumerate(cmd_lines) if ln.startswith('set "PLUGIN_ROOT='))
+    assert cmd_lines[root_idx + 1].lower() == 'cd /d "%plugin_root%"'
+
+    # 2. Place a decoy agy.exe (and agy) in CWD and confirm resolve_agy_binary NEVER selects it
+    decoy_cwd = tmp_path / "untrusted_repo"
+    decoy_cwd.mkdir()
+    decoy_exe = decoy_cwd / ("agy.exe" if os.name == "nt" else "agy")
+    decoy_exe.write_bytes(b"decoy")
+    if os.name != "nt":
+        decoy_exe.chmod(0o755)
+
+    empty_local = tmp_path / "empty_localappdata"
+    empty_local.mkdir()
+    monkeypatch.chdir(decoy_cwd)
+    monkeypatch.setenv("LOCALAPPDATA", str(empty_local))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_local))
+    # Put '.', relative dir, and explicit CWD in PATH -> all must be skipped!
+    monkeypatch.setenv("PATH", os.pathsep.join([".", ".\\", str(decoy_cwd), "relative_dir"]))
+
+    assert resolve_agy_binary("") is None
+    assert resolve_agy_binary("agy") is None
+    if os.name == "nt":
+        assert resolve_agy_binary("agy.exe") is None
+
+    # Adding a separate safe absolute bin dir to PATH resolves that safe binary instead of CWD decoy
+    safe_dir = tmp_path / "safe_bin"
+    safe_dir.mkdir()
+    safe_bin = safe_dir / ("agy.exe" if os.name == "nt" else "agy")
+    safe_bin.write_bytes(b"real")
+    if os.name != "nt":
+        safe_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(decoy_cwd), str(safe_dir)]))
+
+    resolved_blank = resolve_agy_binary("")
+    assert resolved_blank is not None
+    assert Path(resolved_blank).resolve() == safe_bin.resolve()
+    assert Path(resolved_blank).resolve() != decoy_exe.resolve()
+
+    resolved_bare = resolve_agy_binary("agy")
+    assert resolved_bare is not None
+    assert Path(resolved_bare).resolve() == safe_bin.resolve()
+
+
+@pytest.mark.asyncio
+async def test_h7_h8_spawn_close_race_no_orphan_and_cancel_reaps_proc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy, _ = _create_fake_agy_fixture(tmp_path, monkeypatch)
+    cwd = tmp_path / "agy_cwd"
+    cwd.mkdir()
+
+    # --- H7: close() while start() is awaiting create_subprocess_exec must kill & reap spawned proc ---
+    spawned_procs: list[asyncio.subprocess.Process] = []
+    registered: set[agy_backend._AgyStreamWorker] = set()
+    spawn_started = asyncio.Event()
+    allow_return = asyncio.Event()
+    orig_create = asyncio.create_subprocess_exec
+
+    async def _delayed_create(*args, **kwargs):
+        proc = await orig_create(*args, **kwargs)
+        spawned_procs.append(proc)
+        spawn_started.set()
+        await allow_return.wait()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _delayed_create)
+
+    worker_h7 = agy_backend._AgyStreamWorker(
+        agy_bin=str(fake_agy),
+        cwd=cwd,
+        model="gemini-helium-medium",
+        agent="codescope-expert",
+        on_register=registered.add,
+        on_unregister=registered.discard,
+    )
+    start_task = asyncio.create_task(worker_h7.start())
+    await asyncio.wait_for(spawn_started.wait(), timeout=5.0)
+    # Close worker while start() is suspended awaiting spawn return
+    await worker_h7.close(force=True)
+    allow_return.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await start_task
+
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].returncode is not None  # Killed and awaited cleanly (0 orphans!)
+    assert worker_h7.proc is None
+    assert worker_h7 not in registered
+
+    # --- H8: cancelling an in-flight turn executes proc.wait() via signal_kill() + close(force=True) ---
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", orig_create)
+    worker_h8 = agy_backend._AgyStreamWorker(
+        agy_bin=str(fake_agy),
+        cwd=cwd,
+        model="gemini-helium-medium",
+        agent="codescope-expert",
+        on_register=registered.add,
+        on_unregister=registered.discard,
+    )
+    await worker_h8.start()
+    captured_proc = worker_h8.proc
+    assert captured_proc is not None and captured_proc.returncode is None
+
+    turn_task = asyncio.create_task(worker_h8.send_turn("SLEEP_CANCEL", timeout_seconds=15.0))
+    await asyncio.sleep(0.25)
+    turn_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_task
+
+    assert captured_proc.returncode is not None  # proc.wait() actually ran!
+    assert worker_h8.proc is None
+    assert worker_h8 not in registered
+
+
+@pytest.mark.asyncio
+async def test_h9_refcounted_pool_entries_prevent_lock_eviction_split_brain() -> None:
+    pool = AgyWorkerPool(reaper_interval_seconds=60.0)
+    pool_key = "dd::ws::mod::model::agent"
+
+    async def _exercise_on_loop() -> tuple[int, set[int], bool]:
+        in_cs = 0
+        max_concurrent = 0
+        entry_ids: set[int] = set()
+        t1_entered = asyncio.Event()
+        t1_release = asyncio.Event()
+
+        async def _holder() -> None:
+            nonlocal in_cs, max_concurrent
+            async with pool._acquire_entry_on_loop(pool_key) as entry:
+                entry_ids.add(id(entry))
+                in_cs += 1
+                max_concurrent = max(max_concurrent, in_cs)
+                t1_entered.set()
+                await t1_release.wait()
+                in_cs -= 1
+
+        async def _waiter() -> None:
+            nonlocal in_cs, max_concurrent
+            async with pool._acquire_entry_on_loop(pool_key) as entry:
+                entry_ids.add(id(entry))
+                in_cs += 1
+                max_concurrent = max(max_concurrent, in_cs)
+                await asyncio.sleep(0.03)
+                in_cs -= 1
+
+        t1 = asyncio.create_task(_holder())
+        await t1_entered.wait()
+
+        # Queue two waiters while t1 holds the lock
+        t2 = asyncio.create_task(_waiter())
+        t3 = asyncio.create_task(_waiter())
+        await asyncio.sleep(0.01)
+
+        # Trigger reaper and close routines while t1 holds lock & t2/t3 wait
+        assert pool._entries[pool_key].refs == 3
+        await pool._reap_idle_on_loop(0.001)
+        await pool._close_workspace_workers_on_loop("ws", "dd")
+        await pool._close_all_on_loop(dd_norm="dd")
+        assert pool_key in pool._entries
+
+        # Release t1 and immediately race reaper/close + a new waiter t4 in the handoff window!
+        t1_release.set()
+        await t1
+        await pool._reap_idle_on_loop(0.001)
+        await pool._close_workspace_workers_on_loop("ws", "dd")
+        t4 = asyncio.create_task(_waiter())
+
+        await asyncio.gather(t2, t3, t4)
+        return max_concurrent, entry_ids, (pool_key in pool._entries)
+
+    try:
+        max_concurrent, entry_ids, key_still_present = await pool._submit(_exercise_on_loop())
+        assert max_concurrent == 1  # Strictly mutually exclusive (no split-brain!)
+        assert len(entry_ids) == 1  # All 4 tasks shared the exact same _PoolEntry & Lock
+        assert key_still_present is False  # Cleaned up automatically once refs dropped to 0
+    finally:
+        await pool.close_current_loop_workers()
+
+
+def test_h12_split_utf8_chunks_exact_multibyte_boundaries() -> None:
+    text = "中文测试" * 100
+    chunks = split_utf8_chunks(text, max_bytes=100)
+    assert len(chunks) > 1
+    assert all(len(c.encode("utf-8")) <= 100 for c in chunks)
+    assert "".join(chunks) == text
+    assert "".join(chunks).encode("utf-8") == text.encode("utf-8")
+    assert "\ufffd" not in "".join(chunks)
+
+    # Edge case: max_bytes < single codepoint UTF-8 length (3-byte CJK & 4-byte emoji)
+    tiny_cjk = split_utf8_chunks("中文测试", max_bytes=2)
+    assert tiny_cjk == ["中", "文", "测", "试"]
+    assert "".join(tiny_cjk) == "中文测试"
+    assert "\ufffd" not in "".join(tiny_cjk)
+
+    emoji_text = "😀😃😄😁" * 15
+    emoji_chunks = split_utf8_chunks(emoji_text, max_bytes=10)
+    assert all(len(c.encode("utf-8")) <= 10 for c in emoji_chunks)
+    assert "".join(emoji_chunks) == emoji_text
+    assert "\ufffd" not in "".join(emoji_chunks)
+
+    tiny_emoji = split_utf8_chunks("😀😃", max_bytes=2)
+    assert tiny_emoji == ["😀", "😃"]
+
+
+@pytest.mark.asyncio
+async def test_h13_smart_error_classification_session_preservation_and_usage_accumulation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Pure classifier assertions
+    assert agy_backend._is_session_invalid_error("Session not found: conv-1") is True
+    assert agy_backend._is_session_invalid_error("Conversation expired") is True
+    assert agy_backend._is_session_invalid_error("Quota exhausted") is False
+
+    for term_err in (
+        "Not logged in",
+        "401 Unauthorized",
+        "HTTP 403 Forbidden",
+        "Quota exhausted",
+        "HTTP 429 rate limit exceeded",
+        "Invalid model: foo",
+        "Context length exceeded",
+        "agy CLI timed out after 180s",
+        "Workspace stopped; request aborted.",
+        "agy CLI stream closed without result: Quota exhausted",
+    ):
+        assert agy_backend._is_retryable_agy_error(term_err) is False, term_err
+
+    for retry_err in (
+        "agy CLI stream closed without result: process exited prematurely (rc=1)",
+        "agy CLI I/O error: Broken pipe",
+        "HTTP 503 Service Temporarily Unavailable",
+        "502 Bad Gateway",
+        "connection reset by peer",
+    ):
+        assert agy_backend._is_retryable_agy_error(retry_err) is True, retry_err
+
+    # 2. End-to-end pool tests: terminal error preserves session & does NOT retry;
+    #    retryable 503 retries and accumulates prompt/cached/completion tokens & llm_ms.
+    fake_agy, log_path = _create_fake_agy_fixture(tmp_path, monkeypatch)
+    data_dir = tmp_path / "h13_data"
+    repo = tmp_path / "h13_repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("def alpha():\n    return 1\n" * 20, encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        api=ApiConfig(
+            provider="agy_cli",
+            model="gemini-helium-medium",
+            agy_bin=str(fake_agy),
+            agy_agent="codescope-expert",
+            agy_max_session_turns=10,
+            max_retries=2,
+            retry_base_seconds=0.05,
+            timeout_seconds=15.0,
+        ),
+        sharding=ShardingConfig(target_tokens=200, max_tokens=500, max_concurrency=2),
+        context=ContextConfig(update_mode="diff_overlay"),
+    )
+    scan = scan_workspace(repo)
+    plan = build_shard_plan(scan, cfg.sharding)
+    snapshot = build_baseline_snapshot(plan, scan)
+    mod_a = plan.shards[0].module_id
+    telemetry = TelemetryStore(data_dir=data_dir)
+    pool = AgyWorkerPool()
+
+    try:
+        # Step A: establish a valid saved session (Turn 1)
+        a1 = await ask_module_async(
+            plan=plan, scan=scan, module_id=mod_a, question="Warm up session",
+            config=cfg, telemetry=telemetry, snapshot=snapshot, data_dir=data_dir, agy_pool=pool,
+        )
+        assert a1.ok is True
+        sess_store = AgySessionStore(data_dir=data_dir)
+        skey = sess_store.make_key(repo, mod_a, cfg.api.model, cfg.api.agy_agent)
+        saved_before = sess_store.get(skey)
+        assert saved_before is not None
+        logs_before = len(_read_log(log_path))
+
+        # Step B: terminal error ("Quota exhausted") on can_resume must NOT delete saved session & must NOT rotate/retry
+        a_quota = await ask_module_async(
+            plan=plan, scan=scan, module_id=mod_a, question="SIMULATE_QUOTA_ERROR",
+            config=cfg, telemetry=telemetry, snapshot=snapshot, data_dir=data_dir, agy_pool=pool,
+        )
+        assert a_quota.ok is False
+        assert "Quota exhausted" in a_quota.error_message
+        saved_after = sess_store.get(skey)
+        assert saved_after is not None
+        assert saved_after.conversation_id == saved_before.conversation_id
+        assert len(_read_log(log_path)) == logs_before + 1  # Exactly 1 attempt; no fallback Turn 1!
+
+        # Step C: fresh Turn 1 with terminal error ("401 Unauthorized") must NOT retry despite max_retries=2
+        sess_store.delete(skey)
+        logs_before_auth = len(_read_log(log_path))
+        a_auth = await ask_module_async(
+            plan=plan, scan=scan, module_id=mod_a, question="SIMULATE_AUTH_ERROR",
+            config=cfg, telemetry=telemetry, snapshot=snapshot, data_dir=data_dir, agy_pool=pool,
+        )
+        assert a_auth.ok is False
+        assert "401" in a_auth.error_message
+        assert len(_read_log(log_path)) == logs_before_auth + 1  # Zero retries!
+
+        # Step D: fresh Turn 1 with retryable 503 on Attempt 1 -> retries and accumulates tokens & llm_ms
+        (tmp_path / "fake_agy_state" / "transient_503_once.flag").write_text("1", encoding="utf-8")
+        logs_before_503 = len(_read_log(log_path))
+        from codescope.prompt_builder import assemble_module_prompt
+
+        assembled = assemble_module_prompt(plan, scan, mod_a, "SIMULATE_TRANSIENT_503_ONCE", snapshot=snapshot)
+        turn_res = await pool.run_module_turn(
+            workspace_root=repo,
+            module_id=mod_a,
+            assembled=assembled,
+            prompt_question="SIMULATE_TRANSIENT_503_ONCE",
+            config=cfg,
+            data_dir=data_dir,
+        )
+        assert turn_res.ok is True
+        assert len(_read_log(log_path)) == logs_before_503 + 2  # Failed 503 attempt + successful retry
+        # Attempt 1 usage: input=500, cache_read=100 -> prompt=600, cached=100, output=20
+        # Attempt 2 usage: input=8000, cache_read=0 -> prompt=8000, cached=0, output=100
+        assert turn_res.prompt_tokens == 8600
+        assert turn_res.cached_tokens == 100
+        assert turn_res.completion_tokens == 120
+        assert turn_res.llm_ms >= 50.0  # Includes the 50ms spent on the failed 503 attempt
+    finally:
+        await pool.close_current_loop_workers()

@@ -61,7 +61,19 @@ def get_git_dirty_files(workspace_root: Path) -> set[str]:
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain", "-z", "-uall"],
+            [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.quotepath=false",
+                "-c", "diff.external=",
+                "-c", "diff.noprefix=false",
+                "-c", "diff.mnemonicPrefix=false",
+                "--literal-pathspecs",
+                "status",
+                "--porcelain",
+                "-z",
+                "-uall",
+            ],
             cwd=str(workspace_root),
             capture_output=True,
             timeout=5,
@@ -83,12 +95,12 @@ def get_git_dirty_files(workspace_root: Path) -> set[str]:
             continue
         status = entry[:2].decode("utf-8", errors="replace")
         path_bytes = entry[3:]
-        rel_path = path_bytes.decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+        rel_path = path_bytes.decode("utf-8", errors="replace").replace("\\", "/").removeprefix("./").lstrip("/")
         if rel_path:
             dirty.add(rel_path)
         # Renamed/copied entries carry an extra NUL-terminated original path
         if ("R" in status or "C" in status) and idx < len(entries):
-            old_rel = entries[idx].decode("utf-8", errors="replace").replace("\\", "/").lstrip("./")
+            old_rel = entries[idx].decode("utf-8", errors="replace").replace("\\", "/").removeprefix("./").lstrip("/")
             if old_rel:
                 dirty.add(old_rel)
             idx += 1

@@ -122,12 +122,16 @@ class WorkspaceStateStore:
 
     @classmethod
     def list_status_keys_if_exists(cls, data_dir: str | Path, status: str) -> set[str] | None:
-        """Read-only lookup of normalized workspace keys matching `status`; returns None if DB does not exist yet."""
+        """Read-only lookup of normalized workspace keys matching `status`; returns None if DB does not exist or on transient DB error."""
         resolved_dir = get_data_dir(data_dir)
         if not (resolved_dir / "workspace_runtime.db").is_file():
             return None
         norm_status = str(status or "").strip().lower()
-        states = cls(data_dir=resolved_dir).list_all()
+        try:
+            states = cls(data_dir=resolved_dir)._list_all_strict()
+        except sqlite3.Error as exc:
+            logger.warning("Transient workspace_runtime.db error while listing %s workspaces: %s", norm_status, exc)
+            return None
         return {k for k, rec in states.items() if rec.status == norm_status}
 
     @classmethod
@@ -222,16 +226,12 @@ class WorkspaceStateStore:
         except sqlite3.Error as exc:
             logger.debug("Failed to delete workspace_runtime row: %s", exc)
 
-    def list_all(self) -> dict[str, WorkspaceRuntimeState]:
+    def _list_all_strict(self) -> dict[str, WorkspaceRuntimeState]:
         out: dict[str, WorkspaceRuntimeState] = {}
-        try:
-            with self._session() as conn:
-                rows = conn.execute(
-                    "SELECT workspace_key, workspace_path, status, updated_at FROM workspace_runtime"
-                ).fetchall()
-        except sqlite3.Error as exc:
-            logger.debug("Failed to list workspace_runtime.db: %s", exc)
-            return out
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT workspace_key, workspace_path, status, updated_at FROM workspace_runtime"
+            ).fetchall()
         for row in rows:
             status = str(row["status"] or STATUS_STOPPED).strip().lower()
             if status not in _VALID_STATUSES:
@@ -244,3 +244,10 @@ class WorkspaceStateStore:
             )
             out[rec.workspace_key] = rec
         return out
+
+    def list_all(self) -> dict[str, WorkspaceRuntimeState]:
+        try:
+            return self._list_all_strict()
+        except sqlite3.Error as exc:
+            logger.debug("Failed to list workspace_runtime.db: %s", exc)
+            return {}

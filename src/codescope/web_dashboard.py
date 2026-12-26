@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
+import secrets
 import shutil
+import socket
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -73,8 +79,95 @@ logger = logging.getLogger("codescope.dashboard")
 
 _LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 _STATIC_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
+_SESSION_COOKIE_NAME = "codescope_session"
+_SESSION_FILENAME = "dashboard_session.json"
+_HEALTH_MAX_BYTES = 65536
+_SHARDS_CACHE_TTL_SECONDS = 4.0
 
 _norm_path = normalize_workspace_key
+
+
+def _format_http_url(host: str, port: int) -> str:
+    h = (host or "").strip()
+    if ":" in h and not h.startswith("["):
+        return f"http://[{h}]:{port}"
+    return f"http://{h}:{port}"
+
+
+def _canonicalize_loopback_url(url: str) -> str | None:
+    try:
+        parsed = urllib.parse.urlparse((url or "").strip())
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "http":
+        return None
+    if parsed.username or parsed.password:
+        return None
+    hostname = (parsed.hostname or "").lower()
+    if hostname not in _LOOPBACK_HOSTNAMES:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None or not (1 <= port <= 65535):
+        return None
+    return _format_http_url(hostname, port)
+
+
+def _session_file_path(data_dir: Path) -> Path:
+    return data_dir / _SESSION_FILENAME
+
+
+def _read_session_file(data_dir: Path) -> dict[str, Any]:
+    path = _session_file_path(data_dir)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_session_file(data_dir: Path, payload: dict[str, Any]) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    target = _session_file_path(data_dir)
+    content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".dashboard_session.", suffix=".tmp", dir=str(data_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except (OSError, ValueError):
+        return None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP 3xx redirects during health probing."""
+
+    def redirect_request(  # type: ignore[override]
+        self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked: {msg}", headers, fp)
 
 
 def _is_loopback_host_header(host_header: str, expected_port: int | None = None) -> bool:
@@ -112,8 +205,13 @@ def _is_same_dashboard_origin(url_header: str, expected_port: int) -> bool:
     raw = (url_header or "").strip()
     if not raw:
         return False
-    parsed = urllib.parse.urlparse(raw)
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except ValueError:
+        return False
     if parsed.scheme.lower() != "http":
+        return False
+    if parsed.username or parsed.password:
         return False
     if (parsed.hostname or "").lower() not in _LOOPBACK_HOSTNAMES:
         return False
@@ -125,20 +223,27 @@ def _is_same_dashboard_origin(url_header: str, expected_port: int) -> bool:
 
 
 def probe_dashboard_health(url: str, timeout: float = 0.5) -> dict[str, Any] | None:
-    """Probe a candidate loopback dashboard URL's /api/health endpoint (bypassing HTTP proxies)."""
-    parsed = urllib.parse.urlparse((url or "").strip())
-    if parsed.scheme.lower() != "http" or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTNAMES:
+    """Probe a candidate loopback dashboard URL's /api/health endpoint (bypassing proxies, blocking redirects)."""
+    canonical_base = _canonicalize_loopback_url(url)
+    if not canonical_base:
         return None
-    health_url = f"{url.rstrip('/')}/api/health"
+    health_url = f"{canonical_base}/api/health"
     req = urllib.request.Request(health_url, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
         with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            payload = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(_HEALTH_MAX_BYTES)
+            payload = json.loads(raw.decode("utf-8"))
             if isinstance(payload, dict) and payload.get("service") == "codescope-dashboard":
                 return payload
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return None
     except Exception:
         return None
     return None
@@ -149,13 +254,124 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], data_dir: Path) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        data_dir: Path,
+        *,
+        auth_token: str = "",
+        instance_id: str = "",
+    ) -> None:
+        bind_host = str(server_address[0]).strip()
+        if bind_host.startswith("[") and bind_host.endswith("]"):
+            bind_host = bind_host[1:-1]
+        bind_port = int(server_address[1])
+        self.address_family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
         self.data_dir = data_dir
+        self.auth_token = auth_token
+        self.instance_id = instance_id
         self.telemetry = TelemetryStore(data_dir=data_dir)
-        self.dashboard_url = f"http://{server_address[0]}:{server_address[1]}"
-        super().__init__(server_address, handler_cls)
-        actual_host, actual_port = self.server_address[0], self.server_address[1]
-        self.dashboard_url = f"http://{actual_host}:{actual_port}"
+        self.dashboard_url = _format_http_url(bind_host, bind_port)
+        self._shards_cache_lock = threading.Lock()
+        self._shards_cache_cond = threading.Condition(self._shards_cache_lock)
+        self._shards_cache: dict[tuple[Any, ...], tuple[float, list[str], dict[str, Any]]] = {}
+        self._shards_inflight: set[tuple[Any, ...]] = set()
+        self._shards_ws_path_cache: dict[str, tuple[tuple[int, int], str]] = {}
+        self._shards_cache_epoch = 0
+        super().__init__((bind_host, bind_port), handler_cls)
+        actual_host, actual_port = str(self.server_address[0]), int(self.server_address[1])
+        self.dashboard_url = _format_http_url(actual_host, actual_port)
+
+    def _compute_shards_fingerprint(self, workspace_filter: str | None) -> tuple[Any, ...]:
+        norm_filter = _norm_path(workspace_filter) if workspace_filter else ""
+        base_sigs = (
+            _stat_sig(self.data_dir / "config.json"),
+            _stat_sig(self.data_dir / "workspace_runtime.db"),
+            _stat_sig(self.data_dir / "workspace_runtime.db-wal"),
+        )
+        shard_sigs: list[tuple[str, tuple[int, int]]] = []
+        ws_paths: set[str] = set()
+        if workspace_filter:
+            ws_paths.add(workspace_filter)
+        state_dir = self.data_dir / "state"
+        if state_dir.is_dir():
+            try:
+                entries = sorted(os.scandir(state_dir), key=lambda e: e.name)
+            except OSError:
+                entries = []
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                sp = Path(entry.path) / "shards.json"
+                sig = _stat_sig(sp)
+                if sig is None:
+                    continue
+                shard_sigs.append((entry.name, sig))
+                sp_key = str(sp)
+                with self._shards_cache_lock:
+                    cached_ws = self._shards_ws_path_cache.get(sp_key)
+                if cached_ws is not None and cached_ws[0] == sig:
+                    ws_p = cached_ws[1]
+                else:
+                    ws_p = ""
+                    try:
+                        raw = json.loads(sp.read_text(encoding="utf-8"))
+                        if isinstance(raw, dict):
+                            ws_p = str(raw.get("workspace_path") or "").strip()
+                    except Exception:
+                        ws_p = ""
+                    with self._shards_cache_lock:
+                        self._shards_ws_path_cache[sp_key] = (sig, ws_p)
+                if ws_p:
+                    ws_paths.add(ws_p)
+
+        ws_cfg_sigs = tuple(
+            (ws_p, _stat_sig(Path(ws_p) / ".codescope.json"))
+            for ws_p in sorted(ws_paths)
+        )
+        return (norm_filter, base_sigs, tuple(shard_sigs), ws_cfg_sigs)
+
+    def get_shards_payload(self, selected_workspace: str | None) -> tuple[list[str], dict[str, Any]]:
+        while True:
+            with self._shards_cache_cond:
+                epoch_before = self._shards_cache_epoch
+            fp = self._compute_shards_fingerprint(selected_workspace)
+            with self._shards_cache_cond:
+                if self._shards_cache_epoch != epoch_before:
+                    continue
+                key = (epoch_before, fp)
+                now = time.monotonic()
+                cached = self._shards_cache.get(key)
+                if cached is not None and (now - cached[0]) < _SHARDS_CACHE_TTL_SECONDS:
+                    return cached[1], cached[2]
+                if key in self._shards_inflight:
+                    self._shards_cache_cond.wait(timeout=5.0)
+                    continue
+                self._shards_inflight.add(key)
+                break
+
+        built: tuple[list[str], dict[str, Any]] | None = None
+        try:
+            built = _build_shards_payload(self.data_dir, selected_workspace)
+        finally:
+            with self._shards_cache_cond:
+                if built is not None and key[0] == self._shards_cache_epoch:
+                    if len(self._shards_cache) >= 16:
+                        self._shards_cache.clear()
+                    self._shards_cache[key] = (time.monotonic(), built[0], built[1])
+                self._shards_inflight.discard(key)
+                self._shards_cache_cond.notify_all()
+        return built
+
+    def invalidate_shards_cache(self) -> None:
+        with self._shards_cache_cond:
+            self._shards_cache_epoch += 1
+            self._shards_cache.clear()
+            self._shards_cache_cond.notify_all()
 
 
 def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tuple[list[str], dict[str, Any]]:
@@ -269,10 +485,52 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the offline SPA and JSON REST API on loopback only."""
 
     server: _LoopbackHTTPServer
+    timeout = 30.0
 
     def log_message(self, format: str, *args: Any) -> None:
         # Never write HTTP request logs to stdout; log quietly to stderr logger only.
         logger.debug("dashboard http: " + format, *args)
+
+    def _is_valid_token(self, candidate: str) -> bool:
+        expected = getattr(self.server, "auth_token", "") or ""
+        if not expected or not candidate:
+            return False
+        return hmac.compare_digest(candidate, expected)
+
+    def _extract_cookie_token(self) -> str:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return ""
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+            morsel = jar.get(_SESSION_COOKIE_NAME)
+            if morsel is not None:
+                return morsel.value.strip()
+        except Exception:
+            pass
+        for part in raw_cookie.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == _SESSION_COOKIE_NAME:
+                    return v.strip().strip('"')
+        return ""
+
+    def _session_cookie_header(self) -> str:
+        return f"{_SESSION_COOKIE_NAME}={self.server.auth_token}; HttpOnly; SameSite=Strict; Path=/"
+
+    def _check_session_auth(self) -> bool:
+        header_token = (self.headers.get("X-CodeScope-Token") or "").strip()
+        if header_token and self._is_valid_token(header_token):
+            return True
+        cookie_token = self._extract_cookie_token()
+        if cookie_token and self._is_valid_token(cookie_token):
+            return True
+        self._send_json(
+            {"ok": False, "error": "Unauthorized: missing or invalid CodeScope session token"},
+            status=HTTPStatus.UNAUTHORIZED,
+        )
+        return False
 
     def _check_loopback_security(self, *, require_origin_check: bool = False) -> bool:
         expected_port = int(self.server.server_port)
@@ -309,12 +567,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
 
-    def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: dict[str, Any],
+        status: int = HTTPStatus.OK,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self._send_security_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -347,12 +614,33 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_loopback_security():
             return
+        try:
+            self._dispatch_get()
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except Exception as exc:
+            logger.exception("Unhandled error in GET %s", self.path)
+            self._send_json({"ok": False, "error": f"Internal error: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    def _dispatch_get(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         route = parsed.path.rstrip("/") or "/"
         qs = urllib.parse.parse_qs(parsed.query)
 
         if route == "/":
+            if "token" in qs:
+                cand_token = (qs.get("token", [""])[0] or "").strip()
+                if self._is_valid_token(cand_token):
+                    self.send_response(HTTPStatus.FOUND)
+                    self.send_header("Location", "/")
+                    self.send_header("Set-Cookie", self._session_cookie_header())
+                    self.send_header("Cache-Control", "no-store")
+                    self._send_security_headers()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json({"ok": False, "error": "Invalid session token"}, status=HTTPStatus.FORBIDDEN)
+                return
             try:
                 html_bytes = _STATIC_HTML_PATH.read_bytes()
             except OSError as exc:
@@ -368,16 +656,23 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "service": "codescope-dashboard",
                     "version": __version__,
                     "data_dir": str(self.server.data_dir),
+                    "instance_id": self.server.instance_id,
                     "url": self.server.dashboard_url,
                 }
             )
             return
+
+        if route.startswith("/api/"):
+            if not self._check_session_auth():
+                return
 
         if route == "/api/state":
             workspace = (qs.get("workspace", [""])[0] or "").strip() or None
             module_id = (qs.get("module", [""])[0] or "").strip() or None
             status_filter = (qs.get("status", [""])[0] or "").strip() or None
             kind_filter = (qs.get("kind", [""])[0] or "").strip() or None
+            if any("\x00" in val for val in (workspace, module_id, status_filter, kind_filter) if val):
+                raise ValueError("Invalid query parameter: contains null byte")
             try:
                 limit = int(qs.get("limit", ["100"])[0])
             except ValueError:
@@ -392,7 +687,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 kind=kind_filter,
                 limit=limit,
             )
-            shard_workspaces, shards_by_ws = _build_shards_payload(self.server.data_dir, workspace)
+            shard_workspaces, shards_by_ws = self.server.get_shards_payload(workspace)
             all_workspaces = sorted(set(shard_workspaces) | set(telemetry.list_workspaces()))
             _, rg_engine = resolve_rg_binary()
             cfg_live = load_config(data_dir=self.server.data_dir, apply_env=True)
@@ -466,6 +761,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         sync_repo_index(ws_dir, scan, data_dir=self.server.data_dir, snapshot=snapshot)
         runtime_status = WorkspaceStateStore(data_dir=self.server.data_dir).ensure_default_stopped(ws_dir)
         shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
+        self.server.invalidate_shards_cache()
         self._send_json(
             {
                 "ok": True,
@@ -498,6 +794,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except (ValueError, FileNotFoundError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
+        self.server.invalidate_shards_cache()
         self._send_json(
             {
                 "ok": True,
@@ -527,6 +824,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
+        self.server.invalidate_shards_cache()
         payload: dict[str, Any] = {
             "ok": True,
             "runtime_status": res.runtime_status,
@@ -545,8 +843,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if not workspace_path:
             self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
             return
-        asyncio.run(get_default_agy_pool().close_workspace_workers(workspace_path, data_dir=self.server.data_dir))
         WorkspaceStateStore(data_dir=self.server.data_dir).delete(workspace_path)
+        asyncio.run(get_default_agy_pool().close_workspace_workers(workspace_path, data_dir=self.server.data_dir))
         removed_keepalive = KeepAliveManager(data_dir=self.server.data_dir).remove_workspace(workspace_path)
         removed_agy_sessions = 0
         if (self.server.data_dir / "agy_sessions.db").is_file():
@@ -559,6 +857,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         cleared_logs = 0
         if bool(body.get("clear_telemetry", False)):
             cleared_logs = self.server.telemetry.clear(workspace_path=workspace_path)
+        self.server.invalidate_shards_cache()
         self._send_json(
             {
                 "ok": True,
@@ -574,8 +873,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if not self._check_loopback_security(require_origin_check=True):
             return
 
-        parsed = urllib.parse.urlparse(self.path)
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": f"Invalid request path: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+            return
         route = parsed.path.rstrip("/") or "/"
+
+        if route.startswith("/api/") and route != "/api/auth":
+            if not self._check_session_auth():
+                return
 
         try:
             body = self._read_json_body()
@@ -591,9 +898,25 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch_post(self, route: str, body: dict[str, Any]) -> None:
 
+        if route == "/api/auth":
+            token = str(body.get("token") or "").strip()
+            if self._is_valid_token(token):
+                self._send_json(
+                    {"ok": True},
+                    status=HTTPStatus.OK,
+                    extra_headers={"Set-Cookie": self._session_cookie_header()},
+                )
+            else:
+                self._send_json(
+                    {"ok": False, "error": "Invalid session token"},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
+            return
+
         if route == "/api/config":
             try:
                 save_config(body, data_dir=self.server.data_dir)
+                self.server.invalidate_shards_cache()
                 masked = get_masked_config(data_dir=self.server.data_dir, apply_env=False)
                 self._send_json({"ok": True, "config": masked})
             except Exception as exc:
@@ -844,10 +1167,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if rebase_reason:
+                self.server.invalidate_shards_cache()
             if ans.ok:
-                KeepAliveManager(data_dir=self.server.data_dir).record_real_activity(
-                    ws_dir, module_id, cfg, hit_rate=ans.cache_hit_rate
-                )
+                try:
+                    KeepAliveManager(data_dir=self.server.data_dir).record_real_activity(
+                        ws_dir, module_id, cfg, hit_rate=ans.cache_hit_rate
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to record keep-alive activity for %s/%s: %s",
+                        ws_dir,
+                        module_id,
+                        exc,
+                    )
             self._send_json(
                 {
                     "ok": ans.ok,
@@ -882,9 +1215,22 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return
-            ws_dir = Path(workspace_path).expanduser().resolve()
+            try:
+                ws_dir = Path(workspace_path).expanduser().resolve()
+            except (ValueError, OSError) as exc:
+                self._send_json({"ok": False, "error": f"Invalid workspace_path: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+                return
             if not ws_dir.is_dir():
                 self._send_json({"ok": False, "error": f"Directory not found: {ws_dir}"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if load_shard_plan(ws_dir, data_dir=self.server.data_dir) is None:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": f"Workspace is not initialized in CodeScope: {ws_dir}. Initialize it first before using /api/grep.",
+                    },
+                    status=HTTPStatus.BAD_REQUEST,
+                )
                 return
             path_glob = str(body.get("path_glob") or "").strip() or None
             case_sensitive = bool(body.get("case_sensitive", True))
@@ -892,6 +1238,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 max_results = max(1, min(int(body.get("max_results", 100)), 500))
             except (TypeError, ValueError):
                 max_results = 100
+            cfg = load_config(data_dir=self.server.data_dir, workspace_path=ws_dir, apply_env=True)
             try:
                 res = run_grep_search(
                     ws_dir,
@@ -899,11 +1246,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     path_glob=path_glob,
                     case_sensitive=case_sensitive,
                     max_results=max_results,
+                    ignore_globs=cfg.scanner.ignore_globs,
                 )
             except (ValueError, FileNotFoundError, TimeoutError) as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
-            cfg = load_config(data_dir=self.server.data_dir, workspace_path=ws_dir, apply_env=True)
             self.server.telemetry.record(
                 RequestTelemetry(
                     workspace_path=str(ws_dir),
@@ -966,9 +1313,21 @@ class DashboardServerManager:
         self._thread: threading.Thread | None = None
         self._keepalive: KeepAliveManager | None = None
         self._url: str | None = None
+        self._auth_token: str | None = None
+        self._instance_id: str | None = None
 
     @property
     def url(self) -> str | None:
+        return self._url
+
+    @property
+    def auth_token(self) -> str | None:
+        return self._auth_token
+
+    @property
+    def access_url(self) -> str | None:
+        if self._url and self._auth_token:
+            return f"{self._url}/?token={self._auth_token}"
         return self._url
 
     def _url_file(self) -> Path:
@@ -978,8 +1337,16 @@ class DashboardServerManager:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._url_file().write_text(url + "\n", encoding="utf-8")
 
-    def _is_matching_instance(self, health: dict[str, Any] | None) -> bool:
-        if not health:
+    def _is_matching_instance(
+        self,
+        health: dict[str, Any] | None,
+        *,
+        expected_instance_id: str = "",
+    ) -> bool:
+        if not health or not expected_instance_id:
+            return False
+        remote_instance_id = str(health.get("instance_id") or "").strip()
+        if not remote_instance_id or not hmac.compare_digest(remote_instance_id, expected_instance_id):
             return False
         remote_dir = health.get("data_dir")
         if not remote_dir:
@@ -1000,33 +1367,63 @@ class DashboardServerManager:
 
             cfg: CodeScopeConfig = load_config(data_dir=self.data_dir, apply_env=True)
             bind_host = (host or cfg.dashboard.host or "127.0.0.1").strip()
+            if bind_host.startswith("[") and bind_host.endswith("]"):
+                bind_host = bind_host[1:-1]
             if bind_host not in _LOOPBACK_HOSTNAMES:
                 bind_host = "127.0.0.1"
             preferred_port = int(port if port is not None else cfg.dashboard.port)
 
-            # 1. Probe preferred port first for existing CodeScope instance sharing the same data_dir
-            preferred_url = f"http://{bind_host}:{preferred_port}"
-            if self._is_matching_instance(probe_dashboard_health(preferred_url)):
-                self._url = preferred_url
-                self._write_url_file(preferred_url)
-                return preferred_url, True
+            local_session = _read_session_file(self.data_dir)
+            existing_token = str(local_session.get("auth_token") or "").strip()
+            existing_instance_id = str(local_session.get("instance_id") or "").strip()
+            existing_session_url = str(local_session.get("url") or "").strip()
 
-            # 2. Also probe saved dashboard_url.txt (in case an existing instance fell back to another port)
-            url_file = self._url_file()
-            if url_file.is_file():
-                saved_url = url_file.read_text(encoding="utf-8").strip()
-                if saved_url and saved_url != preferred_url:
-                    if self._is_matching_instance(probe_dashboard_health(saved_url)):
-                        self._url = saved_url
-                        return saved_url, True
+            # 1-2. Probe existing CodeScope instance ONLY when local dashboard_session.json has a live instance_id
+            if existing_instance_id and existing_token:
+                probe_candidates: list[str] = []
+                if preferred_port > 0:
+                    probe_candidates.append(_format_http_url(bind_host, preferred_port))
+                if existing_session_url:
+                    canon_sess = _canonicalize_loopback_url(existing_session_url)
+                    if canon_sess and canon_sess not in probe_candidates:
+                        probe_candidates.append(canon_sess)
+                url_file = self._url_file()
+                if url_file.is_file():
+                    saved_url = url_file.read_text(encoding="utf-8").strip()
+                    canon_saved = _canonicalize_loopback_url(saved_url)
+                    if canon_saved and canon_saved not in probe_candidates:
+                        probe_candidates.append(canon_saved)
+
+                for cand_url in probe_candidates:
+                    if self._is_matching_instance(
+                        probe_dashboard_health(cand_url),
+                        expected_instance_id=existing_instance_id,
+                    ):
+                        self._url = cand_url
+                        self._auth_token = existing_token
+                        self._instance_id = existing_instance_id
+                        self._write_url_file(cand_url)
+                        return cand_url, True
 
             # 3. Bind preferred port or fall back to next available loopback port
+            auth_token = existing_token if len(existing_token) >= 32 else secrets.token_urlsafe(32)
+            instance_id = secrets.token_hex(16)
             server: _LoopbackHTTPServer | None = None
             last_exc: Exception | None = None
-            candidate_ports = list(range(preferred_port, min(preferred_port + 50, 65535))) + [0]
+            candidate_ports = (
+                [0]
+                if preferred_port <= 0
+                else (list(range(preferred_port, min(preferred_port + 50, 65535))) + [0])
+            )
             for cand_port in candidate_ports:
                 try:
-                    server = _LoopbackHTTPServer((bind_host, cand_port), DashboardRequestHandler, self.data_dir)
+                    server = _LoopbackHTTPServer(
+                        (bind_host, cand_port),
+                        DashboardRequestHandler,
+                        self.data_dir,
+                        auth_token=auth_token,
+                        instance_id=instance_id,
+                    )
                     break
                 except OSError as exc:
                     last_exc = exc
@@ -1037,7 +1434,18 @@ class DashboardServerManager:
 
             self._server = server
             self._url = server.dashboard_url
+            self._auth_token = auth_token
+            self._instance_id = instance_id
             self._write_url_file(self._url)
+            _write_session_file(
+                self.data_dir,
+                {
+                    "auth_token": auth_token,
+                    "instance_id": instance_id,
+                    "url": self._url,
+                    "pid": os.getpid(),
+                },
+            )
 
             self._thread = threading.Thread(
                 target=server.serve_forever,
@@ -1058,6 +1466,7 @@ class DashboardServerManager:
                 finally:
                     self._keepalive = None
             if self._server is not None:
+                stopped_instance_id = self._instance_id or ""
                 try:
                     self._server.shutdown()
                     self._server.server_close()
@@ -1065,6 +1474,16 @@ class DashboardServerManager:
                     self._server = None
                     self._thread = None
                     self._url = None
+                    self._instance_id = None
+                    self._auth_token = None
+                if stopped_instance_id:
+                    try:
+                        current_session = _read_session_file(self.data_dir)
+                        if str(current_session.get("instance_id") or "") == stopped_instance_id:
+                            current_session["instance_id"] = ""
+                            _write_session_file(self.data_dir, current_session)
+                    except Exception:
+                        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1079,18 +1498,19 @@ def main(argv: list[str] | None = None) -> int:
 
     manager = DashboardServerManager(data_dir=args.data_dir)
     url, reused = manager.ensure_running(host=args.host, port=args.port, daemon=False)
+    open_url = manager.access_url or url
 
     if args.open_browser:
         try:
-            webbrowser.open(url)
+            webbrowser.open(open_url)
         except Exception as exc:
             sys.stderr.write(f"[codescope-dashboard] Failed to open browser: {exc}\n")
 
     if reused:
-        sys.stderr.write(f"[codescope-dashboard] Reusing active dashboard at {url}\n")
+        sys.stderr.write(f"[codescope-dashboard] Reusing active dashboard at {open_url}\n")
         return 0
 
-    sys.stderr.write(f"[codescope-dashboard] Running at {url} (data_dir={manager.data_dir}). Press Ctrl+C to stop.\n")
+    sys.stderr.write(f"[codescope-dashboard] Running at {open_url} (data_dir={manager.data_dir}). Press Ctrl+C to stop.\n")
     sys.stderr.flush()
     try:
         while manager._thread is not None and manager._thread.is_alive():

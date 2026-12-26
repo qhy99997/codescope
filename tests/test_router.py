@@ -445,3 +445,120 @@ def test_rank_files_and_lru_cache_persistence(tmp_path: Path) -> None:
     assert res_zh.candidates[0].module_id == "net"
     assert res_zh.low_confidence is False
 
+
+def test_h11_concurrent_sync_repo_index_keeps_len_totals_exact(tmp_path: Path) -> None:
+    import threading
+
+    clear_index_cache()
+    repo = tmp_path / "concurrent_repo"
+    data_dir = tmp_path / "concurrent_data"
+    (repo / "svc").mkdir(parents=True)
+    for i in range(6):
+        (repo / "svc" / f"mod_{i}.py").write_text(
+            f"def handler_{i}(payload):\n    return payload + {i}\n",
+            encoding="utf-8",
+        )
+
+    initial_scan = scan_workspace(repo)
+    sync_repo_index(repo, initial_scan, data_dir=data_dir)
+
+    write_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _writer(tid: int) -> None:
+        try:
+            for step in range(8):
+                with write_lock:
+                    target = repo / "svc" / f"mod_{(tid + step) % 6}.py"
+                    target.write_text(
+                        f"class Worker_{tid}_{step}:\n"
+                        f"    def compute_metric_{tid}_{step}(self, value):\n"
+                        f"        return value * {step + 1}\n",
+                        encoding="utf-8",
+                    )
+                    os.utime(
+                        target,
+                        ns=(
+                            target.stat().st_atime_ns,
+                            target.stat().st_mtime_ns + (step + 1) * 1_000_000_000,
+                        ),
+                    )
+                    scan_now = scan_workspace(repo)
+                idx_now, _ = sync_repo_index(repo, scan_now, data_dir=data_dir)
+                # Every returned index snapshot must have exact _len_totals with 0 drift
+                idx_now._ensure_memory_structures()
+                expected = [
+                    sum(len(e.path_terms) for e in idx_now.files.values()),
+                    sum(len(e.symbol_terms) for e in idx_now.files.values()),
+                    sum(len(e.comment_terms) for e in idx_now.files.values()),
+                    sum(sum(e.term_counts.get(t, 1) for t in e.body_terms) for e in idx_now.files.values()),
+                ]
+                assert idx_now._len_totals == expected
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            for _ in range(25):
+                loaded = load_repo_index(repo, data_dir=data_dir)
+                if loaded is None:
+                    continue
+                rank_files(loaded, "compute_metric payload handler")
+                payload = loaded.to_dict()
+                assert isinstance(payload["files"], dict)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [
+        *[threading.Thread(target=_writer, args=(i,)) for i in range(4)],
+        *[threading.Thread(target=_reader) for _ in range(4)],
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+
+    final_scan = scan_workspace(repo)
+    final_idx, _ = sync_repo_index(repo, final_scan, data_dir=data_dir)
+    final_idx._ensure_memory_structures()
+    expected_final = [
+        sum(len(e.path_terms) for e in final_idx.files.values()),
+        sum(len(e.symbol_terms) for e in final_idx.files.values()),
+        sum(len(e.comment_terms) for e in final_idx.files.values()),
+        sum(sum(e.term_counts.get(t, 1) for t in e.body_terms) for e in final_idx.files.values()),
+    ]
+    assert final_idx._len_totals == expected_final
+
+
+def test_h14_markdown_heading_regex_linear_on_40kb_line() -> None:
+    import time
+
+    from codescope.router import _extract_comment_text, extract_file_features
+
+    # Normal heading with trailing hashes must still strip trailing `#` and whitespace (both LF and CRLF)
+    normal_md = "## PaymentGatewayService ###   \nBody text.\n"
+    assert "PaymentGatewayService" in extract_symbols(normal_md, ".md")
+    assert _extract_comment_text(normal_md, ".md") == "PaymentGatewayService"
+
+    crlf_md = "## PaymentGatewayService ###   \r\n### RetryPolicyHandler ##\r\nBody text.\r\n"
+    assert {"PaymentGatewayService", "RetryPolicyHandler"}.issubset(extract_symbols(crlf_md, ".md"))
+    assert _extract_comment_text(crlf_md, ".md") == "PaymentGatewayService\nRetryPolicyHandler"
+
+    # Malicious 40KB Markdown lines that previously caused catastrophic backtracking
+    hostile_docs = [
+        "# " + (" " * 40_000) + "x\n",
+        "# " + "a" + (" " * 40_000) + "!\n",
+        "# " + ("#" * 40_000) + "!\n",
+        (" " * 40_000) + "\n",
+    ]
+    t0 = time.perf_counter()
+    for doc in hostile_docs:
+        extract_symbols(doc, ".md")
+        _extract_comment_text(doc, ".md")
+        extract_file_features("docs/hostile.md", 1, len(doc), doc)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.05, f"Markdown heading regex took too long: {elapsed:.4f}s"
+
+

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import logging
 import math
-import os
 import re
-import tempfile
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from codescope import get_data_dir
+from codescope.fs_atomic import atomic_write_bytes, read_bytes_with_retry, repo_file_lock
 from codescope.scanner import ScannedFile, ScanResult, is_secret_file, read_sanitized_file
 from codescope.sharder import ShardPlan, ShardSpec, compute_repo_hash, resolve_shard_files
 from codescope.snapshot import BaselineSnapshot
@@ -28,6 +28,17 @@ INDEX_VERSION = 1
 _INDEX_CACHE_LOCK = threading.Lock()
 _INDEX_CACHE: OrderedDict[str, tuple[int, int, RepoSearchIndex]] = OrderedDict()
 _INDEX_CACHE_MAX = 8
+_SYNC_LOCKS_GUARD = threading.Lock()
+_SYNC_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_repo_sync_lock(repo_hash: str) -> threading.RLock:
+    with _SYNC_LOCKS_GUARD:
+        lock = _SYNC_LOCKS.get(repo_hash)
+        if lock is None:
+            lock = threading.RLock()
+            _SYNC_LOCKS[repo_hash] = lock
+        return lock
 
 _MAX_ANALYZE_CHARS = 200_000
 _MAX_PATH_TERMS = 24
@@ -221,7 +232,7 @@ _IDL_SYM_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 
-_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$", re.MULTILINE)
+_MD_HEADING_RE = re.compile(r"^[ \t]*#{1,6}[ \t]+([^\n]+)$", re.MULTILINE)
 
 # Comment extractors
 _HASH_COMMENT_RE = re.compile(r"(?:^|[ \t])#([^\n]+)", re.MULTILINE)
@@ -325,25 +336,29 @@ class RepoSearchIndex:
     version: int = INDEX_VERSION
     _inverted: dict[str, set[str]] | None = field(default=None, init=False, repr=False, compare=False)
     _len_totals: list[int] | None = field(default=None, init=False, repr=False, compare=False)
+    _mem_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def _ensure_memory_structures(self) -> None:
         if self._inverted is not None and self._len_totals is not None:
             return
-        inv: dict[str, set[str]] = {}
-        totals = [0, 0, 0, 0]  # path, symbol, comment, body
-        for rel, entry in self.files.items():
-            totals[0] += len(entry.path_terms)
-            totals[1] += len(entry.symbol_terms)
-            totals[2] += len(entry.comment_terms)
-            totals[3] += sum(entry.term_counts.get(t, 1) for t in entry.body_terms)
-            for term in entry.all_unique_terms():
-                bucket = inv.get(term)
-                if bucket is None:
-                    inv[term] = {rel}
-                else:
-                    bucket.add(rel)
-        self._inverted = inv
-        self._len_totals = totals
+        with self._mem_lock:
+            if self._inverted is not None and self._len_totals is not None:
+                return
+            inv: dict[str, set[str]] = {}
+            totals = [0, 0, 0, 0]  # path, symbol, comment, body
+            for rel, entry in self.files.items():
+                totals[0] += len(entry.path_terms)
+                totals[1] += len(entry.symbol_terms)
+                totals[2] += len(entry.comment_terms)
+                totals[3] += sum(entry.term_counts.get(t, 1) for t in entry.body_terms)
+                for term in entry.all_unique_terms():
+                    bucket = inv.get(term)
+                    if bucket is None:
+                        inv[term] = {rel}
+                    else:
+                        bucket.add(rel)
+            self._len_totals = totals
+            self._inverted = inv
 
     def _remove_from_memory(self, rel: str, old_entry: FileFeatureEntry) -> None:
         if self._inverted is None or self._len_totals is None:
@@ -374,16 +389,18 @@ class RepoSearchIndex:
                 bucket.add(rel)
 
     def put_entry(self, entry: FileFeatureEntry) -> None:
-        old = self.files.get(entry.rel_path)
-        if old is not None:
-            self._remove_from_memory(entry.rel_path, old)
-        self.files[entry.rel_path] = entry
-        self._add_to_memory(entry.rel_path, entry)
+        with self._mem_lock:
+            old = self.files.get(entry.rel_path)
+            if old is not None:
+                self._remove_from_memory(entry.rel_path, old)
+            self.files[entry.rel_path] = entry
+            self._add_to_memory(entry.rel_path, entry)
 
     def remove_entry(self, rel_path: str) -> None:
-        old = self.files.pop(rel_path, None)
-        if old is not None:
-            self._remove_from_memory(rel_path, old)
+        with self._mem_lock:
+            old = self.files.pop(rel_path, None)
+            if old is not None:
+                self._remove_from_memory(rel_path, old)
 
     def avg_field_lengths(self) -> tuple[float, float, float, float]:
         self._ensure_memory_structures()
@@ -698,7 +715,7 @@ def extract_symbols(text: str, ext: str) -> list[str]:
     elif low_ext in _MARKDOWN_EXTS:
         # Capture code-like identifiers mentioned in headings
         for m in _MD_HEADING_RE.finditer(sample):
-            heading = m.group(1)
+            heading = m.group(1).rstrip(" \t\r#").strip()
             for ident in _ASCII_IDENT_RE.findall(heading):
                 if "_" in ident or any(ch.isupper() for ch in ident[1:]):
                     _record(ident)
@@ -724,7 +741,9 @@ def _extract_comment_text(text: str, ext: str) -> str:
 
     if low_ext in _MARKDOWN_EXTS:
         for m in _MD_HEADING_RE.finditer(sample):
-            parts.append(m.group(1))
+            heading = m.group(1).rstrip(" \t\r#").strip()
+            if heading:
+                parts.append(heading)
         return "\n".join(parts)
 
     if low_ext in _HASH_COMMENT_EXTS:
@@ -826,32 +845,25 @@ def extract_file_features(rel_path: str, mtime_ns: int, size: int, content: str)
 
 def save_repo_index(index: RepoSearchIndex, data_dir: str | Path | None = None) -> Path:
     path = get_router_index_path(index.workspace_path, data_dir=data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".idx_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as raw_fh:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=6, mtime=0) as gz:
-                encoded = json.dumps(index.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                gz.write(encoded)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    lock_path = path.parent / ".state.lock"
+    encoded = json.dumps(index.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
+        gz.write(encoded)
+    payload = buf.getvalue()
 
-    try:
-        st = path.stat()
-        key = str(path)
-        with _INDEX_CACHE_LOCK:
-            _INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, index)
-            _INDEX_CACHE.move_to_end(key)
-            while len(_INDEX_CACHE) > _INDEX_CACHE_MAX:
-                _INDEX_CACHE.popitem(last=False)
-    except OSError:
-        pass
+    with repo_file_lock(lock_path):
+        atomic_write_bytes(path, payload, lock_path=lock_path)
+        try:
+            st = path.stat()
+            key = str(path)
+            with _INDEX_CACHE_LOCK:
+                _INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, index)
+                _INDEX_CACHE.move_to_end(key)
+                while len(_INDEX_CACHE) > _INDEX_CACHE_MAX:
+                    _INDEX_CACHE.popitem(last=False)
+        except OSError:
+            pass
     return path
 
 
@@ -871,9 +883,12 @@ def load_repo_index(workspace_path: str | Path, data_dir: str | Path | None = No
             _INDEX_CACHE.move_to_end(key)
             return cached[2]
 
+    lock_path = path.parent / ".state.lock"
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            data = json.load(fh)
+        with repo_file_lock(lock_path):
+            raw_bytes = read_bytes_with_retry(path, lock_path=lock_path)
+            st = path.stat()
+        data = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
         if not isinstance(data, dict) or int(data.get("version", 0)) != INDEX_VERSION:
             return None
         idx = RepoSearchIndex.from_dict(data)
@@ -903,64 +918,74 @@ def sync_repo_index(
     repo_hash = compute_repo_hash(ws_root)
     idx_path = get_router_index_path(ws_root, data_dir=data_dir)
 
-    index: RepoSearchIndex | None = None
-    if not force_rebuild:
-        index = load_repo_index(ws_root, data_dir=data_dir)
-    if index is None:
-        index = RepoSearchIndex(
-            workspace_path=str(ws_root),
-            repo_hash=repo_hash,
-            updated_at=datetime.now(timezone.utc).isoformat(),
-            files={},
-        )
-
     live_by_rel: dict[str, ScannedFile] = {
         sf.rel_path: sf for sf in scan.files if not is_secret_file(sf.rel_path)
     }
 
-    stats = IndexSyncStats(total_files=len(live_by_rel))
-    dirty = force_rebuild or (not idx_path.is_file())
+    with _get_repo_sync_lock(repo_hash):
+        base_index: RepoSearchIndex | None = None
+        if not force_rebuild:
+            base_index = load_repo_index(ws_root, data_dir=data_dir)
 
-    # 1. Remove deleted or newly ignored files immediately (no ghost files)
-    stale_paths = [rel for rel in list(index.files.keys()) if rel not in live_by_rel]
-    for rel in stale_paths:
-        index.remove_entry(rel)
-        stats.removed += 1
-        dirty = True
+        base_files = base_index.files if base_index is not None else {}
+        stats = IndexSyncStats(total_files=len(live_by_rel))
 
-    # 2. Reuse unchanged entries; extract only added / modified / moved files
-    snap_files = snapshot.files if snapshot is not None else {}
-    for rel, sf in live_by_rel.items():
-        existing = index.files.get(rel)
-        if existing is not None and existing.mtime_ns == sf.mtime_ns and existing.size == sf.size:
-            stats.reused += 1
-            continue
+        # 1. Identify deleted or newly ignored files without mutating cached base_index
+        stale_paths = [rel for rel in base_files if rel not in live_by_rel]
+        stats.removed = len(stale_paths)
 
-        snap_entry = snap_files.get(rel)
-        if snap_entry is not None and snap_entry.mtime_ns == sf.mtime_ns and snap_entry.size == sf.size:
-            content = snap_entry.content
-            stats.from_snapshot += 1
-        else:
-            try:
-                content = read_sanitized_file(sf.abs_path)
-            except OSError:
+        # 2. Reuse unchanged entries; extract only added / modified / moved files
+        updated_entries: dict[str, FileFeatureEntry] = {}
+        snap_files = snapshot.files if snapshot is not None else {}
+        for rel, sf in live_by_rel.items():
+            existing = base_files.get(rel)
+            if existing is not None and existing.mtime_ns == sf.mtime_ns and existing.size == sf.size:
+                stats.reused += 1
                 continue
-            stats.from_disk += 1
 
-        entry = extract_file_features(rel, sf.mtime_ns, sf.size, content)
-        index.put_entry(entry)
-        stats.updated += 1
-        dirty = True
+            snap_entry = snap_files.get(rel)
+            if snap_entry is not None and snap_entry.mtime_ns == sf.mtime_ns and snap_entry.size == sf.size:
+                content = snap_entry.content
+                stats.from_snapshot += 1
+            else:
+                try:
+                    content = read_sanitized_file(sf.abs_path)
+                except OSError:
+                    continue
+                stats.from_disk += 1
 
-    if dirty:
-        index.workspace_path = str(ws_root)
-        index.repo_hash = repo_hash
-        index.updated_at = datetime.now(timezone.utc).isoformat()
-        save_repo_index(index, data_dir=data_dir)
+            updated_entries[rel] = extract_file_features(rel, sf.mtime_ns, sf.size, content)
+            stats.updated += 1
+
+        dirty = (
+            force_rebuild
+            or base_index is None
+            or (not idx_path.is_file())
+            or bool(stale_paths)
+            or bool(updated_entries)
+        )
+
+        if not dirty and base_index is not None:
+            stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return base_index, stats
+
+        # Copy-on-write: build a fresh immutable-to-readers RepoSearchIndex before publishing
+        new_files = dict(base_files)
+        for rel in stale_paths:
+            new_files.pop(rel, None)
+        new_files.update(updated_entries)
+
+        new_index = RepoSearchIndex(
+            workspace_path=str(ws_root),
+            repo_hash=repo_hash,
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            files=new_files,
+        )
+        new_index._ensure_memory_structures()
+        save_repo_index(new_index, data_dir=data_dir)
         stats.saved = True
-
-    stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    return index, stats
+        stats.elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return new_index, stats
 
 
 def _compute_idf(n_docs: int, df: int) -> float:

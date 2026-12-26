@@ -5,26 +5,30 @@ from __future__ import annotations
 import difflib
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import subprocess
-import tempfile
 import threading
+import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from codescope import get_data_dir
 from codescope.config import CodeScopeConfig, ContextConfig
+from codescope.fs_atomic import atomic_write_bytes, read_bytes_with_retry, repo_file_lock
 from codescope.scanner import ScannedFile, ScanResult, is_secret_file, read_sanitized_file, redact_secrets
 from codescope.sharder import (
     ShardPlan,
-    build_shard_plan,
+    ShardSpec,
     compute_repo_hash,
     resolve_shard_files,
     save_shard_plan,
+    select_shared_base,
 )
 from codescope.tokenizer import estimate_tokens
 
@@ -34,14 +38,27 @@ _SNAPSHOT_CACHE_LOCK = threading.Lock()
 _SNAPSHOT_CACHE: dict[str, tuple[int, int, BaselineSnapshot]] = {}
 _SNAPSHOT_CACHE_MAX = 8
 
+_SAFE_GIT_FLAGS: tuple[str, ...] = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.quotepath=false",
+    "-c", "diff.external=",
+    "-c", "diff.noprefix=false",
+    "-c", "diff.mnemonicPrefix=false",
+    "--literal-pathspecs",
+)
+
+_GIT_DIFF_BATCH_MAX_PATHS = 80
+_GIT_DIFF_BATCH_MAX_CHARS = 12_000
+_FUNC_HEADER_MAX_LINE_LEN = 512
+
 _FUNC_HEADER_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:async\s+)?def\s+\w+\s*\(|"
-    r"class\s+\w+|"
-    r"(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+\w+|"
-    r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+|"
-    r"func\s+(?:\([^)]*\)\s*)?\w+\s*\(|"
-    r"(?:public|private|protected|internal|static|virtual|override|async|\s)+\w[\w<>,\s\[\]]*\s+\w+\s*\("
+    r"^[ \t]*(?:"
+    r"(?:async[ \t]+)?def[ \t]+\w+[ \t]*\(|"
+    r"class[ \t]+\w+|"
+    r"(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]+\w+|"
+    r"(?:pub(?:\([^)\n]*\))?[ \t]+)?(?:async[ \t]+)?fn[ \t]+\w+|"
+    r"func[ \t]+(?:\([^)\n]*\)[ \t]*)?\w+[ \t]*\(|"
+    r"(?:(?:public|private|protected|internal|static|virtual|override|async)[ \t]+)+\w[\w<>, \t\[\]]{0,80}[ \t]+\w+[ \t]*\("
     r")"
 )
 
@@ -160,7 +177,7 @@ def _run_git_cmd(workspace_root: Path, args: list[str], *, timeout: float = 10.0
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         return subprocess.run(
-            ["git", *args],
+            ["git", *_SAFE_GIT_FLAGS, *args],
             cwd=str(workspace_root),
             capture_output=True,
             timeout=timeout,
@@ -224,31 +241,24 @@ def build_baseline_snapshot(plan: ShardPlan, scan: ScanResult) -> BaselineSnapsh
 
 def save_baseline_snapshot(snapshot: BaselineSnapshot, data_dir: str | Path | None = None) -> Path:
     path = get_snapshot_path(snapshot.workspace_path, data_dir=data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".snap_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as raw_fh:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=6) as gz:
-                encoded = json.dumps(snapshot.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                gz.write(encoded)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    lock_path = path.parent / ".state.lock"
+    encoded = json.dumps(snapshot.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6) as gz:
+        gz.write(encoded)
+    payload = buf.getvalue()
 
-    try:
-        st = path.stat()
-        key = str(path)
-        with _SNAPSHOT_CACHE_LOCK:
-            if len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX and key not in _SNAPSHOT_CACHE:
-                _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
-            _SNAPSHOT_CACHE[key] = (st.st_mtime_ns, st.st_size, snapshot)
-    except OSError:
-        pass
+    with repo_file_lock(lock_path):
+        atomic_write_bytes(path, payload, lock_path=lock_path)
+        try:
+            st = path.stat()
+            key = str(path)
+            with _SNAPSHOT_CACHE_LOCK:
+                if len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX and key not in _SNAPSHOT_CACHE:
+                    _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+                _SNAPSHOT_CACHE[key] = (st.st_mtime_ns, st.st_size, snapshot)
+        except OSError:
+            pass
     return path
 
 
@@ -267,9 +277,12 @@ def load_baseline_snapshot(workspace_path: str | Path, data_dir: str | Path | No
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
             return cached[2]
 
+    lock_path = path.parent / ".state.lock"
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as fh:
-            data = json.load(fh)
+        with repo_file_lock(lock_path):
+            raw_bytes = read_bytes_with_retry(path, lock_path=lock_path)
+            st = path.stat()
+        data = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
         snap = BaselineSnapshot.from_dict(data)
     except Exception as exc:
         logger.debug("Failed to load baseline snapshot %s: %s", path, exc)
@@ -315,6 +328,8 @@ def _find_enclosing_function_bounds(lines: list[str], start_idx: int, end_idx: i
     header_indent: int | None = None
     for i in range(min(start_idx, n - 1), -1, -1):
         line = lines[i]
+        if len(line) > _FUNC_HEADER_MAX_LINE_LEN:
+            continue
         if _FUNC_HEADER_RE.match(line):
             func_start = i
             header_indent = len(line) - len(line.lstrip(" \t"))
@@ -331,7 +346,7 @@ def _find_enclosing_function_bounds(lines: list[str], start_idx: int, end_idx: i
             continue
         indent = len(line) - len(line.lstrip(" \t"))
         if indent <= header_indent and (
-            _FUNC_HEADER_RE.match(line)
+            (len(line) <= _FUNC_HEADER_MAX_LINE_LEN and _FUNC_HEADER_RE.match(line))
             or stripped.startswith("@")
             or (indent == 0 and not stripped.startswith((")", "]", "}", "else", "elif", "except", "finally", "catch")))
         ):
@@ -355,14 +370,43 @@ def _python_unified_diff(rel_path: str, old_text: str, new_text: str, *, context
     return "".join(diff_lines).strip()
 
 
-def _map_old_index_to_new(opcodes: list[tuple[str, int, int, int, int]], old_idx: int) -> int:
+def _map_old_index_to_new(
+    opcodes: list[tuple[str, int, int, int, int]],
+    old_idx: int,
+    *,
+    is_end: bool = False,
+) -> int:
     """Map an exact line index in old_lines to its corresponding line index in new_lines."""
-    for tag, a1, a2, b1, b2 in opcodes:
+    if not opcodes:
+        return 0
+    if not is_end and old_idx <= opcodes[0][1]:
+        return opcodes[0][3]
+
+    total = len(opcodes)
+    for idx, (tag, a1, a2, b1, b2) in enumerate(opcodes):
         if a1 <= old_idx <= a2:
             if tag == "equal":
-                return b1 + (old_idx - a1)
-            return b1 if old_idx == a1 else b2
-    return opcodes[-1][4] if opcodes else 0
+                mapped = b1 + (old_idx - a1)
+            elif tag == "insert":
+                mapped = b2 if is_end else b1
+            else:
+                mapped = b1 if old_idx == a1 else b2
+
+            if is_end and old_idx == a2:
+                cur = idx + 1
+                while (
+                    cur < total
+                    and opcodes[cur][0] == "insert"
+                    and opcodes[cur][1] == old_idx
+                    and opcodes[cur][2] == old_idx
+                ):
+                    mapped = opcodes[cur][4]
+                    cur += 1
+            return mapped
+
+    if old_idx < opcodes[0][1]:
+        return opcodes[0][3]
+    return opcodes[-1][4]
 
 
 def _python_function_context_diff(
@@ -377,25 +421,35 @@ def _python_function_context_diff(
     old_lines = old_text.splitlines(keepends=True)
     new_lines = new_text.splitlines(keepends=True)
     sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    all_opcodes = sm.get_opcodes()
+    # Copy opcodes BEFORE get_grouped_opcodes(), which mutates SequenceMatcher.opcodes in-place!
+    all_opcodes = list(sm.get_opcodes())
     groups = list(sm.get_grouped_opcodes(n=fallback_context_lines))
     if not groups:
         return "", False
 
     # Expand and merge old_lines spans first, then map exact corresponding new_lines spans via opcodes
     old_spans: list[tuple[int, int]] = []
+    old_len = len(old_lines)
     for grp in groups:
         i1, i2 = grp[0][1], grp[-1][2]
-        fi1, fi2 = _find_enclosing_function_bounds(old_lines, i1, i2)
+        if i1 == i2 == old_len:
+            fi1, fi2 = i1, i2
+        else:
+            fi1, fi2 = _find_enclosing_function_bounds(old_lines, i1, i2)
         if old_spans and fi1 <= old_spans[-1][1]:
             old_spans[-1] = (old_spans[-1][0], max(old_spans[-1][1], fi2))
         else:
             old_spans.append((fi1, fi2))
 
+    # Guarantee pure-insert hunks appended at EOF are always represented
+    if all_opcodes and all_opcodes[-1][0] == "insert" and all_opcodes[-1][1] == all_opcodes[-1][2] == old_len:
+        if not old_spans or old_spans[-1][1] < old_len:
+            old_spans.append((old_len, old_len))
+
     out: list[str] = [f"--- a/{rel_path}\n", f"+++ b/{rel_path}\n"]
     for fi1, fi2 in old_spans:
-        ej1 = _map_old_index_to_new(all_opcodes, fi1)
-        ej2 = _map_old_index_to_new(all_opcodes, fi2)
+        ej1 = _map_old_index_to_new(all_opcodes, fi1, is_end=False)
+        ej2 = _map_old_index_to_new(all_opcodes, fi2, is_end=True)
         sub_old = old_lines[fi1:fi2]
         sub_new = new_lines[ej1:ej2]
         sub_sm = difflib.SequenceMatcher(None, sub_old, sub_new, autojunk=False)
@@ -420,13 +474,37 @@ def _python_function_context_diff(
                 for ln in sub_new[b1:b2]:
                     body.append("+" + ln if ln.endswith("\n") else "+" + ln + "\n")
                 new_cnt += b2 - b1
-        out.append(f"@@ -{fi1 + 1},{old_cnt} +{ej1 + 1},{new_cnt} @@\n")
+        old_start = fi1 if old_cnt == 0 else fi1 + 1
+        new_start = ej1 if new_cnt == 0 else ej1 + 1
+        out.append(f"@@ -{old_start},{old_cnt} +{new_start},{new_cnt} @@\n")
         out.extend(body)
 
     rendered = "".join(out).strip()
-    if len(rendered.splitlines()) > max_function_lines:
+    if max_function_lines > 0 and len(rendered.splitlines()) > max_function_lines:
         return _python_unified_diff(rel_path, old_text, new_text, context_lines=fallback_context_lines), True
     return rendered, False
+
+
+def _batch_rel_paths(
+    rel_paths: list[str],
+    *,
+    max_paths: int = _GIT_DIFF_BATCH_MAX_PATHS,
+    max_chars: int = _GIT_DIFF_BATCH_MAX_CHARS,
+) -> list[list[str]]:
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for rel in rel_paths:
+        cost = len(rel) + 3
+        if current and (len(current) >= max_paths or current_chars + cost > max_chars):
+            batches.append(current)
+            current = []
+            current_chars = 0
+        current.append(rel)
+        current_chars += cost
+    if current:
+        batches.append(current)
+    return batches
 
 
 def _git_diff_for_files(
@@ -435,7 +513,7 @@ def _git_diff_for_files(
     rel_paths: list[str],
     context_cfg: ContextConfig,
 ) -> tuple[dict[str, str], list[str]]:
-    """Run batch git diff against baseline_commit with per-file -W -> -U N safety fallback."""
+    """Run batched git diff against baseline_commit with per-file -W -> -U N safety fallback."""
     if not baseline_commit or not rel_paths:
         return {}, []
 
@@ -443,16 +521,18 @@ def _git_diff_for_files(
     u_flag = f"-U{context_cfg.diff_unified_lines}"
     primary_flag = "-W" if want_func else u_flag
 
-    proc = _run_git_cmd(
-        workspace_root,
-        ["diff", "--no-color", primary_flag, baseline_commit, "--", *rel_paths],
-        timeout=15.0,
-    )
-    if proc is None or proc.returncode != 0:
-        return {}, []
+    sections: dict[str, str] = {}
+    for batch in _batch_rel_paths(rel_paths):
+        proc = _run_git_cmd(
+            workspace_root,
+            ["diff", "--no-color", "--no-ext-diff", "--no-textconv", primary_flag, baseline_commit, "--", *batch],
+            timeout=15.0,
+        )
+        if proc is None or proc.returncode != 0:
+            continue
+        raw_text = proc.stdout.decode("utf-8", errors="replace")
+        sections.update(_split_git_diff_by_file(raw_text))
 
-    raw_text = proc.stdout.decode("utf-8", errors="replace")
-    sections = _split_git_diff_by_file(raw_text)
     fallback_files: list[str] = []
 
     if want_func and context_cfg.diff_max_function_lines > 0:
@@ -462,17 +542,18 @@ def _git_diff_for_files(
             if len(sec.splitlines()) > context_cfg.diff_max_function_lines
         ]
         if oversized:
-            fb_proc = _run_git_cmd(
-                workspace_root,
-                ["diff", "--no-color", u_flag, baseline_commit, "--", *oversized],
-                timeout=15.0,
-            )
-            if fb_proc is not None and fb_proc.returncode == 0:
-                fb_sections = _split_git_diff_by_file(fb_proc.stdout.decode("utf-8", errors="replace"))
-                for rel in oversized:
-                    if rel in fb_sections:
-                        sections[rel] = fb_sections[rel]
-                        fallback_files.append(rel)
+            for batch in _batch_rel_paths(oversized):
+                fb_proc = _run_git_cmd(
+                    workspace_root,
+                    ["diff", "--no-color", "--no-ext-diff", "--no-textconv", u_flag, baseline_commit, "--", *batch],
+                    timeout=15.0,
+                )
+                if fb_proc is not None and fb_proc.returncode == 0:
+                    fb_sections = _split_git_diff_by_file(fb_proc.stdout.decode("utf-8", errors="replace"))
+                    for rel in batch:
+                        if rel in fb_sections:
+                            sections[rel] = fb_sections[rel]
+                            fallback_files.append(rel)
 
     sanitized: dict[str, str] = {}
     for rel, sec in sections.items():
@@ -481,6 +562,10 @@ def _git_diff_for_files(
         redacted, _ = redact_secrets(sec)
         sanitized[rel] = redacted
     return sanitized, fallback_files
+
+
+def _contains_secret_marker(text: str) -> bool:
+    return "[REDACTED_SECRET]" in text or "PRIVATE KEY" in text
 
 
 def compute_module_diff_overlay(
@@ -532,13 +617,20 @@ def compute_module_diff_overlay(
             diff_engine="none",
         )
 
+    secret_bearing_rels = {
+        rel
+        for rel, old_text, new_text in modified_pairs
+        if _contains_secret_marker(old_text) or _contains_secret_marker(new_text)
+    }
+    git_candidate_rels = [rel for rel in modified_rels if rel not in secret_bearing_rels]
+
     git_sections: dict[str, str] = {}
     fallback_files: list[str] = []
-    if modified_rels and snapshot.baseline_git_commit:
+    if git_candidate_rels and snapshot.baseline_git_commit:
         git_sections, fallback_files = _git_diff_for_files(
             scan.workspace_root,
             snapshot.baseline_git_commit,
-            modified_rels,
+            git_candidate_rels,
             context_cfg,
         )
 
@@ -548,7 +640,7 @@ def compute_module_diff_overlay(
     file_breakdown: list[dict[str, Any]] = []
 
     for rel, old_text, new_text in modified_pairs:
-        sec = git_sections.get(rel)
+        sec = None if rel in secret_bearing_rels else git_sections.get(rel)
         if sec:
             used_git = True
             diff_text = sec
@@ -661,15 +753,49 @@ def _rebuild_plan_preserving_summaries(
     cfg: CodeScopeConfig,
     data_dir: str | Path | None,
 ) -> tuple[ShardPlan, BaselineSnapshot]:
-    old_summaries = {s.module_id: s.summary for s in old_plan.shards if s.summary}
-    new_plan = build_shard_plan(scan, cfg.sharding)
+    """Rebase snapshot & refresh shard metadata WITHOUT re-bin-packing or renaming module_ids."""
+    max_file_mtime = max((f.mtime_ns for f in scan.files), default=0)
+    new_baseline_mtime_ns = max(time.time_ns(), max_file_mtime, old_plan.baseline_mtime_ns + 1)
+    shared_base_files, shared_base_tokens = select_shared_base(scan.files, old_plan.shared_base_max_tokens)
+
+    cloned_shards = [
+        ShardSpec(
+            module_id=s.module_id,
+            name=s.name,
+            dirs=list(s.dirs),
+            globs=list(s.globs),
+            is_test=s.is_test,
+            is_catchall=s.is_catchall,
+            summary=s.summary,
+            baseline_file_count=s.baseline_file_count,
+            baseline_tokens=s.baseline_tokens,
+        )
+        for s in old_plan.shards
+    ]
+    new_plan = ShardPlan(
+        version=old_plan.version,
+        workspace_path=old_plan.workspace_path,
+        repo_hash=old_plan.repo_hash,
+        baseline_mtime_ns=new_baseline_mtime_ns,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        target_tokens=old_plan.target_tokens,
+        max_tokens=old_plan.max_tokens,
+        shared_base_max_tokens=old_plan.shared_base_max_tokens,
+        separate_tests=old_plan.separate_tests,
+        shared_base_files=shared_base_files,
+        shared_base_tokens=shared_base_tokens,
+        shards=cloned_shards,
+    )
+    shard_file_map = resolve_shard_files(new_plan, scan)
     for shard in new_plan.shards:
-        prev = old_summaries.get(shard.module_id)
-        if prev:
-            shard.summary = prev
-    save_shard_plan(new_plan, data_dir=data_dir)
+        mod_files = shard_file_map.get(shard.module_id, [])
+        shard.baseline_file_count = len(mod_files)
+        shard.baseline_tokens = sum(f.tokens for f in mod_files)
+
+    # Persist in strict safe order: snapshot FIRST, then shards.json
     new_snapshot = build_baseline_snapshot(new_plan, scan)
     save_baseline_snapshot(new_snapshot, data_dir=data_dir)
+    save_shard_plan(new_plan, data_dir=data_dir)
     return new_plan, new_snapshot
 
 

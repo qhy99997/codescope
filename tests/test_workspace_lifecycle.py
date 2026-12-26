@@ -405,7 +405,7 @@ def test_dashboard_workspace_start_stop_warmup_remove_and_safety_guards(tmp_path
     mgr = DashboardServerManager(data_dir=data_dir)
     dash_url, _ = mgr.ensure_running(host="127.0.0.1", port=port)
     try:
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": mgr.auth_token or ""}) as client:
             # 0. Unsafe root guard enforced on BOTH /api/workspaces/init and /api/workspaces/start
             r_unsafe_init = client.post(f"{dash_url}/api/workspaces/init", json={"workspace_path": str(Path.home())})
             assert r_unsafe_init.status_code == 400 and "拒绝" in r_unsafe_init.json()["error"]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,8 +13,20 @@ from typing import Any
 
 import pytest
 
-from codescope.config import ApiConfig, CodeScopeConfig, ContextConfig, ExpertConfig, PricingConfig, ShardingConfig
+from codescope.config import (
+    ApiConfig,
+    CodeScopeConfig,
+    ContextConfig,
+    ExpertConfig,
+    PricingConfig,
+    ScannerConfig,
+    ShardingConfig,
+    save_config,
+)
+from codescope.keepalive import KeepAliveManager
+from codescope.lifecycle import start_workspace_lifecycle
 from codescope.llm_client import (
+    ExpertAnswer,
     append_irrelevant_gate_instruction,
     ask_module_async,
     ask_modules_parallel_async,
@@ -20,12 +34,14 @@ from codescope.llm_client import (
     extract_usage,
     is_not_in_module_response,
     ping_api_async,
+    probe_module_cache_async,
 )
 from codescope.prompt_builder import assemble_module_prompt
 from codescope.scanner import scan_workspace
-from codescope.sharder import build_shard_plan
+from codescope.sharder import ShardPlan, ShardSpec, build_shard_plan, save_shard_plan
 from codescope.snapshot import build_baseline_snapshot
 from codescope.telemetry import TelemetryStore
+from codescope.workspace_state import STATUS_RUNNING, STATUS_STOPPED, WorkspaceStateStore
 
 
 class _MockLLMState:
@@ -84,7 +100,85 @@ def _start_mock_llm_server(state: _MockLLMState) -> tuple[ThreadingHTTPServer, s
                 messages = body.get("messages") or []
                 tool_msgs = [m for m in messages if m.get("role") == "tool"]
 
-                if mode == "rg_two_rounds" and len(tool_msgs) < 2 and "tools" in body:
+                if mode == "rg_round1_then_500":
+                    if len(tool_msgs) == 0 and "tools" in body:
+                        payload = {
+                            "id": "chatcmpl-round-err-1",
+                            "model": body.get("model", "mock-model"),
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_err_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "rg_search",
+                                                    "arguments": json.dumps({"pattern": "MAGIC_TOKEN_1"}),
+                                                },
+                                            }
+                                        ],
+                                    },
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 5000,
+                                "completion_tokens": 30,
+                                "prompt_cache_hit_tokens": 4000,
+                            },
+                        }
+                    else:
+                        resp = json.dumps({"error": {"message": "upstream internal error"}}).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp)))
+                        self.end_headers()
+                        self.wfile.write(resp)
+                        return
+                elif mode == "rg_echo_once" and len(tool_msgs) == 0 and "tools" in body:
+                    payload = {
+                        "id": "chatcmpl-rg-echo-1",
+                        "model": body.get("model", "mock-model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_echo_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "rg_search",
+                                                "arguments": json.dumps({"pattern": "IGNORE_GLOB_TARGET"}),
+                                            },
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 2000, "completion_tokens": 20},
+                    }
+                elif mode == "rg_echo_once" and len(tool_msgs) >= 1:
+                    payload = {
+                        "id": "chatcmpl-rg-echo-2",
+                        "model": body.get("model", "mock-model"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": f"RG_OUTPUT:\n{tool_msgs[0].get('content', '')}",
+                                },
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 2500, "completion_tokens": 40},
+                    }
+                elif mode == "rg_two_rounds" and len(tool_msgs) < 2 and "tools" in body:
                     pattern = "MAGIC_TOKEN_1" if len(tool_msgs) == 0 else "MAGIC_TOKEN_2"
                     payload = {
                         "id": f"chatcmpl-round-{len(tool_msgs)}",
@@ -482,3 +576,309 @@ async def test_irrelevant_gate_preserves_prefix_cache_and_flags_answers(tmp_path
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_extract_usage_anthropic_separate_cache_read_tokens() -> None:
+    # Anthropic Messages API reports input_tokens as uncached-only, separate from cache_read_input_tokens
+    assert extract_usage(
+        {"usage": {"input_tokens": 0, "cache_read_input_tokens": 180000, "output_tokens": 150}}
+    ) == (180000, 180000, 150)
+    assert extract_usage(
+        {"usage": {"input_tokens": 500, "cache_read_input_tokens": 180000, "output_tokens": 150}}
+    ) == (180500, 180000, 150)
+    assert extract_usage(
+        {
+            "usage": {
+                "input_tokens": 500,
+                "cache_read_input_tokens": 180000,
+                "cache_creation_input_tokens": 1000,
+                "output_tokens": 150,
+            }
+        }
+    ) == (181500, 180000, 150)
+    assert extract_usage(
+        {"usage": {"input_tokens": 1000, "cache_read_input_tokens": 400, "output_tokens": 50}}
+    ) == (1400, 400, 50)
+    # OpenAI/DeepSeek inclusive prompt_tokens formats remain unchanged
+    assert extract_usage(
+        {"usage": {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 800}}}
+    ) == (1000, 800, 50)
+    assert extract_usage(
+        {"usage": {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_cache_hit_tokens": 700}}
+    ) == (1000, 700, 50)
+
+
+@pytest.mark.asyncio
+async def test_llm_client_error_cost_accounting_and_telemetry_fault_tolerance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("MAGIC_TOKEN_1 = 'alpha'\n" * 20, encoding="utf-8")
+    scan = scan_workspace(repo)
+    plan = build_shard_plan(scan, ShardingConfig(target_tokens=300, max_tokens=500))
+    mod_id = plan.shards[0].module_id
+
+    state = _MockLLMState()
+    server, base_url = _start_mock_llm_server(state)
+    store = TelemetryStore(data_dir=tmp_path / "data")
+    try:
+        cfg = CodeScopeConfig(
+            api=ApiConfig(base_url=base_url, api_key="sk-mock", model="deepseek-chat", max_retries=0),
+            expert=ExpertConfig(enable_internal_rg=True, max_tool_rounds=2),
+            pricing=PricingConfig(currency="¥", input_per_1m=2.0, cached_input_per_1m=0.2, output_per_1m=3.0),
+        )
+
+        # 1. Round 1 consumes tokens, Round 2 fails HTTP 500 -> error telemetry records real estimated_cost > 0!
+        state.mode = "rg_round1_then_500"
+        err_ans = await ask_module_async(
+            plan=plan,
+            scan=scan,
+            module_id=mod_id,
+            question="Trigger round 2 failure",
+            config=cfg,
+            telemetry=store,
+            enable_rg=True,
+        )
+        assert err_ans.ok is False
+        assert err_ans.prompt_tokens == 5000
+        assert err_ans.cached_tokens == 4000
+        assert err_ans.estimated_cost > 0.0
+        rows = store.list_requests(status="error", limit=5)
+        assert len(rows) == 1
+        assert rows[0]["prompt_tokens"] == 5000
+        assert rows[0]["cached_tokens"] == 4000
+        assert rows[0]["cache_hit_rate"] == pytest.approx(0.8)
+        assert rows[0]["estimated_cost"] > 0.0
+        assert rows[0]["saved_cost"] > 0.0
+
+        # 2. Transient sqlite3.OperationalError in telemetry.record never discards a successful LLM answer
+        state.mode = "openai_cached"
+
+        def _broken_record(_item):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(store, "record", _broken_record)
+        ok_ans = await ask_module_async(
+            plan=plan,
+            scan=scan,
+            module_id=mod_id,
+            question="Answer despite telemetry lock",
+            config=cfg,
+            telemetry=store,
+            enable_rg=False,
+        )
+        assert ok_ans.ok is True
+        assert "分析结论" in ok_ans.text
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_llm_client_internal_rg_respects_ignore_globs_and_runs_in_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "ignored_dir").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("IGNORE_GLOB_TARGET = 'visible'\n", encoding="utf-8")
+    (repo / "ignored_dir" / "hidden.py").write_text("IGNORE_GLOB_TARGET = 'excluded'\n", encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        api=ApiConfig(base_url="", api_key="sk-mock", model="mock", timeout_seconds=15),
+        scanner=ScannerConfig(ignore_globs=["ignored_dir/**"]),
+        expert=ExpertConfig(enable_internal_rg=True, max_tool_rounds=2),
+    )
+    scan = scan_workspace(repo, ignore_globs=cfg.scanner.ignore_globs)
+    plan = build_shard_plan(scan, cfg.sharding)
+    mod_id = plan.shards[0].module_id
+
+    state = _MockLLMState()
+    state.mode = "rg_echo_once"
+    server, base_url = _start_mock_llm_server(state)
+    cfg.api.base_url = base_url
+    store = TelemetryStore(data_dir=tmp_path / "data")
+
+    real_to_thread = asyncio.to_thread
+    thread_calls: list[str] = []
+
+    async def _spy_to_thread(func, /, *args, **kwargs):
+        thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _spy_to_thread)
+
+    try:
+        ans = await ask_module_async(
+            plan=plan,
+            scan=scan,
+            module_id=mod_id,
+            question="Search IGNORE_GLOB_TARGET",
+            config=cfg,
+            telemetry=store,
+            enable_rg=True,
+        )
+        assert ans.ok is True
+        assert ans.tool_rounds == 1
+        assert "_execute_rg_tool_call" in thread_calls
+        assert "mod_a/a.py" in ans.raw_content
+        assert "ignored_dir/hidden.py" not in ans.raw_content
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_openai_probe_aborts_when_workspace_is_stopped(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("X = 1\n", encoding="utf-8")
+    scan = scan_workspace(repo)
+    plan = build_shard_plan(scan, ShardingConfig(target_tokens=300, max_tokens=500))
+    mod_id = plan.shards[0].module_id
+
+    data_dir = tmp_path / "data"
+    WorkspaceStateStore(data_dir=data_dir).set_status(repo, STATUS_STOPPED)
+
+    state = _MockLLMState()
+    server, base_url = _start_mock_llm_server(state)
+    store = TelemetryStore(data_dir=data_dir)
+    try:
+        cfg = CodeScopeConfig(
+            api=ApiConfig(base_url=base_url, api_key="sk-mock", model="mock", timeout_seconds=15),
+        )
+        ans = await probe_module_cache_async(
+            plan=plan,
+            scan=scan,
+            module_id=mod_id,
+            config=cfg,
+            telemetry=store,
+            data_dir=data_dir,
+        )
+        assert ans.ok is False
+        assert "stopped" in ans.error_message.lower()
+        assert state.requests == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_warmup_recomputes_rebased_shards_isolates_errors_and_survives_ka_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    repo = tmp_path / "repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_b").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("A = 1\n" * 40, encoding="utf-8")
+    (repo / "mod_b" / "b.py").write_text("B = 2\n" * 40, encoding="utf-8")
+
+    save_config(
+        {
+            "api": {
+                "provider": "openai",
+                "base_url": "https://mock.local/v1",
+                "api_key": "sk-mock-lifecycle",
+                "model": "mock-model",
+            },
+            "sharding": {"target_tokens": 100, "max_tokens": 300, "max_concurrency": 2},
+        },
+        data_dir=data_dir,
+    )
+
+    # Pre-seed an older shard plan; prepare_workspace_context will simulate an auto-rebase returning new shard IDs
+    scan = scan_workspace(repo)
+    old_plan = build_shard_plan(scan, ShardingConfig(target_tokens=100, max_tokens=300))
+    save_shard_plan(old_plan, data_dir=data_dir)
+
+    rebased_plan = ShardPlan(
+        workspace_path=old_plan.workspace_path,
+        repo_hash=old_plan.repo_hash,
+        baseline_mtime_ns=old_plan.baseline_mtime_ns + 1,
+        created_at=old_plan.created_at,
+        target_tokens=old_plan.target_tokens,
+        max_tokens=old_plan.max_tokens,
+        shared_base_max_tokens=old_plan.shared_base_max_tokens,
+        separate_tests=old_plan.separate_tests,
+        shared_base_files=old_plan.shared_base_files,
+        shared_base_tokens=old_plan.shared_base_tokens,
+        shards=[
+            ShardSpec(module_id="rebased-a", name="Rebased A", dirs=["mod_a"], globs=["mod_a/**"], is_test=False),
+            ShardSpec(module_id="rebased-b", name="Rebased B", dirs=["mod_b"], globs=["mod_b/**"], is_test=False),
+        ],
+    )
+
+    def _fake_prepare(ws_root, plan, scan_arg, cfg_arg, **kwargs):
+        return rebased_plan, None, True, "simulated_rebase"
+
+    warmed_ids: list[str] = []
+
+    async def _fake_probe(*, module_id: str, **_kwargs) -> ExpertAnswer:
+        warmed_ids.append(module_id)
+        if module_id == "rebased-a":
+            raise RuntimeError("transient shard crash")
+        return ExpertAnswer(module_id=module_id, ok=True, text="OK", cache_hit_rate=0.9)
+
+    def _broken_ka_record(*_args, **_kwargs) -> None:
+        raise sqlite3.OperationalError("keepalive.db locked")
+
+    monkeypatch.setattr("codescope.lifecycle.prepare_workspace_context", _fake_prepare)
+    monkeypatch.setattr("codescope.lifecycle.probe_module_cache_async", _fake_probe)
+    monkeypatch.setattr(KeepAliveManager, "record_real_activity", _broken_ka_record)
+
+    res = await start_workspace_lifecycle(repo, data_dir=data_dir, warmup=True, include_tests=False)
+    assert res.runtime_status == STATUS_RUNNING
+    assert set(warmed_ids) == {"rebased-a", "rebased-b"}
+    assert res.warmed_count == 1
+    assert res.failed_count == 1
+    assert res.failed_modules == ["rebased-a"]
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_start_survives_keepalive_init_failure_and_skips_ka_when_no_warmup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    save_config(
+        {
+            "api": {
+                "provider": "openai",
+                "base_url": "https://mock.local/v1",
+                "api_key": "sk-mock-lifecycle",
+                "model": "mock-model",
+            },
+            "sharding": {"target_tokens": 5000, "max_tokens": 10000},
+        },
+        data_dir=data_dir,
+    )
+
+    ka_init_calls = 0
+
+    def _broken_ka_init(*_args, **_kwargs):
+        nonlocal ka_init_calls
+        ka_init_calls += 1
+        raise sqlite3.OperationalError("keepalive.db unreadable")
+
+    async def _ok_probe(*, module_id: str, **_kwargs) -> ExpertAnswer:
+        return ExpertAnswer(module_id=module_id, ok=True, text="OK", cache_hit_rate=0.95)
+
+    monkeypatch.setattr("codescope.lifecycle.KeepAliveManager", _broken_ka_init)
+    monkeypatch.setattr("codescope.lifecycle.probe_module_cache_async", _ok_probe)
+
+    # 1. warmup=False: must NOT instantiate KeepAliveManager at all
+    res_no_warm = await start_workspace_lifecycle(repo, data_dir=data_dir, warmup=False)
+    assert res_no_warm.runtime_status == STATUS_RUNNING
+    assert ka_init_calls == 0
+
+    # 2. warmup=True: KeepAliveManager construction failure is isolated inside try/except
+    res_warm = await start_workspace_lifecycle(repo, data_dir=data_dir, warmup=True)
+    assert res_warm.runtime_status == STATUS_RUNNING
+    assert res_warm.warmed_count == 1
+    assert res_warm.failed_count == 0
+    assert ka_init_calls == 1

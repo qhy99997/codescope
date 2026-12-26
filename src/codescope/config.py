@@ -267,14 +267,15 @@ def validate_agy_identifier(raw: Any, *, field_name: str, allow_empty: bool = Fa
 
 
 def validate_agy_bin_path(raw: Any) -> str:
-    """Validate optional custom `agy_bin` path (reject UNC/network paths, scripts, and non-agy binaries)."""
+    """Validate optional custom `agy_bin` path (reject UNC/network/device paths, scripts, and non-agy binaries)."""
     cleaned = str(raw or "").strip()
     if not cleaned:
         return ""
     if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
         raise ValueError("api.agy_bin contains invalid control characters.")
-    if cleaned.startswith(("\\\\", "//")):
-        raise ValueError("api.agy_bin must be a local path; UNC/network paths are not allowed.")
+    norm_slashes = cleaned.replace("/", "\\")
+    if norm_slashes.startswith("\\\\"):
+        raise ValueError("api.agy_bin must be a local path; UNC/network or device paths are not allowed.")
     p = Path(cleaned)
     if p.suffix.lower() in _FORBIDDEN_AGY_EXTS:
         raise ValueError("api.agy_bin must point to a native agy executable, not a script wrapper.")
@@ -625,12 +626,45 @@ def save_config(
         api_updates.pop("api_key_configured", None)
         existing_key = existing.api.api_key
         existing_masked = mask_api_key(existing_key)
+        submitted_key = str(api_updates.get("api_key") or "").strip() if "api_key" in api_updates else ""
+        is_masked_placeholder = (
+            (bool(existing_masked) and submitted_key == existing_masked)
+            or ("..." in submitted_key)
+            or ("***" in submitted_key)
+        )
+        new_key_supplied = (not clear_key) and bool(submitted_key) and not is_masked_placeholder
+
+        next_base_url = str(api_updates.get("base_url", existing.api.base_url))
+        prev_origin = url_origin(existing.api.base_url)
+        next_origin = url_origin(next_base_url)
+        if (
+            next_provider == "openai"
+            and next_origin is not None
+            and prev_origin is not None
+            and next_origin != prev_origin
+            and not new_key_supplied
+        ):
+            if (
+                os.environ.get("CODESCOPE_API_KEY", "").strip()
+                and not os.environ.get("CODESCOPE_BASE_URL", "").strip()
+            ):
+                raise ValueError(
+                    "Base URL host changed while CODESCOPE_API_KEY is set without CODESCOPE_BASE_URL; "
+                    "refusing to save because clearing the disk key cannot stop CODESCOPE_API_KEY from "
+                    "being sent to the new host. Provide a new API key or update CODESCOPE_BASE_URL / CODESCOPE_API_KEY."
+                )
+            if existing_key and not clear_key:
+                raise ValueError(
+                    "Base URL host changed; please provide a new API key or set clear_api_key=True."
+                )
+
         if clear_key:
             api_updates["api_key"] = ""
         elif "api_key" in api_updates:
-            submitted = str(api_updates.get("api_key") or "").strip()
-            if not submitted or (existing_masked and submitted == existing_masked):
+            if not submitted_key or is_masked_placeholder:
                 api_updates["api_key"] = existing_key
+            else:
+                api_updates["api_key"] = submitted_key
 
     merged = _deep_merge(existing_dict, sanitized_updates)
     normalized = normalize_config_dict(merged)

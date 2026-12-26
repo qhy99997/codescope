@@ -1455,6 +1455,20 @@
       <div class="modal-actions" id="modal-actions"></div>
     </div>
   </div>
+  <!-- AUTH UNLOCK MODAL -->
+  <div class="modal-bg" id="auth-modal-bg">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <h3 id="auth-modal-title">输入会话令牌以解锁面板</h3>
+      <div class="muted" style="color:var(--text-secondary);line-height:1.55;">
+        当前浏览器会话未认证。请从 <code>data/dashboard_session.json</code> 的 <code>auth_token</code> 字段复制令牌，或通过 <code>open-dashboard.cmd</code> / MCP 工具 <code>get_dashboard_url</code> 自动带令牌打开。
+      </div>
+      <input type="password" id="auth-token-input" autocomplete="off" placeholder="粘贴 dashboard_session.json 中的 auth_token" style="width:100%;margin-top:12px;" />
+      <div id="auth-modal-err" class="field-err" style="padding:6px 0 0;"></div>
+      <div class="modal-actions">
+        <button class="primary" id="btn-auth-submit" type="button">解锁并继续</button>
+      </div>
+    </div>
+  </div>
   <div class="svg-tip" id="svg-tip"></div>
   <div class="toast" id="toast"></div>
 
@@ -1471,6 +1485,9 @@
       pgRaw: '',
       pgTimer: null,
       refreshTimer: null,
+      inFlight: false,
+      pendingFetch: null,
+      authRequired: false,
       fetchSeq: 0,
       data: null,
     };
@@ -2504,7 +2521,7 @@
         },
         dashboard: {
           enabled: document.getElementById('cfg-dash-enabled').checked,
-          host: '127.0.0.1',
+          host: (document.getElementById('cfg-dash-host')?.value || '').trim() || state.data?.config?.dashboard?.host || '127.0.0.1',
           port: Number(document.getElementById('cfg-dash-port').value),
         },
       };
@@ -2685,8 +2702,119 @@
       toast(`已导出 ${rows.length} 条`);
     }
 
-    // Fetch State
-    async function fetchState({ forceSettings = false } = {}) {
+    // Auth Unlock Modal & Non-reentrant Polling
+    function cancelNextPoll() {
+      if (state.refreshTimer !== null) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = null;
+      }
+    }
+
+    function shouldAutoPoll() {
+      return (
+        Boolean(document.getElementById('auto-refresh-toggle')?.checked) &&
+        !document.hidden &&
+        !state.authRequired
+      );
+    }
+
+    function scheduleNextPoll() {
+      cancelNextPoll();
+      if (!shouldAutoPoll()) return;
+      state.refreshTimer = setTimeout(async () => {
+        state.refreshTimer = null;
+        if (!shouldAutoPoll()) return;
+        if (state.tab !== 'settings' && state.tab !== 'playground') {
+          await fetchState({ fromPoll: true });
+        } else {
+          scheduleNextPoll();
+        }
+      }, 5000);
+    }
+
+    function showAuthModal(errMsg = '') {
+      state.authRequired = true;
+      state.pendingFetch = null;
+      cancelNextPoll();
+      document.getElementById('server-meta').textContent = 'Locked';
+      document.getElementById('model-dot').className = 'dot warn';
+      const errEl = document.getElementById('auth-modal-err');
+      if (errMsg) {
+        errEl.textContent = errMsg;
+        errEl.classList.add('show');
+      } else {
+        errEl.textContent = '';
+        errEl.classList.remove('show');
+      }
+      document.getElementById('auth-modal-bg').classList.add('open');
+      setTimeout(() => document.getElementById('auth-token-input')?.focus(), 30);
+    }
+
+    function hideAuthModal() {
+      state.authRequired = false;
+      document.getElementById('auth-modal-bg').classList.remove('open');
+      const input = document.getElementById('auth-token-input');
+      if (input) input.value = '';
+      const errEl = document.getElementById('auth-modal-err');
+      if (errEl) {
+        errEl.textContent = '';
+        errEl.classList.remove('show');
+      }
+    }
+
+    async function submitAuthToken() {
+      const input = document.getElementById('auth-token-input');
+      const btn = document.getElementById('btn-auth-submit');
+      const errEl = document.getElementById('auth-modal-err');
+      const token = (input.value || '').trim();
+      if (!token) {
+        errEl.textContent = '请输入会话令牌';
+        errEl.classList.add('show');
+        return;
+      }
+      btn.disabled = true;
+      errEl.classList.remove('show');
+      try {
+        const resp = await fetch('/api/auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        const d = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+        if (!resp.ok || !d.ok) {
+          errEl.textContent = d.error || '令牌无效，请检查后重试';
+          errEl.classList.add('show');
+          return;
+        }
+        hideAuthModal();
+        toast('面板已解锁');
+        await fetchState({ forceSettings: true });
+      } catch (e) {
+        errEl.textContent = `认证请求失败: ${e.message}`;
+        errEl.classList.add('show');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById('btn-auth-submit').addEventListener('click', submitAuthToken);
+    document.getElementById('auth-token-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') submitAuthToken();
+    });
+
+    // Fetch State (non-reentrant single-flight)
+    async function fetchState({ forceSettings = false, fromPoll = false } = {}) {
+      if (state.authRequired && fromPoll) return;
+      if (state.inFlight) {
+        if (!fromPoll) {
+          state.pendingFetch = {
+            forceSettings: Boolean(forceSettings || state.pendingFetch?.forceSettings),
+          };
+        }
+        return;
+      }
+      cancelNextPoll();
+      state.inFlight = true;
       const seq = ++state.fetchSeq;
       try {
         const p = new URLSearchParams();
@@ -2697,9 +2825,15 @@
           if (st) p.set('status', st);
           p.set('limit', document.getElementById('req-limit').value);
         }
-        const d = await (await fetch(`/api/state?${p.toString()}`, { cache: 'no-store' })).json();
+        const resp = await fetch(`/api/state?${p.toString()}`, { cache: 'no-store' });
+        if (resp.status === 401) {
+          showAuthModal();
+          return;
+        }
+        const d = await resp.json();
         if (seq !== state.fetchSeq) return;
         if (!d.ok) throw new Error(d.error);
+        if (state.authRequired) hideAuthModal();
         state.data = d;
 
         document.getElementById('server-meta').textContent = `v${d.server.version}`;
@@ -2735,6 +2869,15 @@
       } catch (e) {
         document.getElementById('server-meta').textContent = 'Offline';
         document.getElementById('model-dot').className = 'dot err';
+      } finally {
+        state.inFlight = false;
+        if (state.pendingFetch && !state.authRequired) {
+          const nextOpts = state.pendingFetch;
+          state.pendingFetch = null;
+          fetchState(nextOpts);
+        } else {
+          scheduleNextPoll();
+        }
       }
     }
 
@@ -2751,17 +2894,24 @@
     document.getElementById('req-search').addEventListener('input', () => { if (state.data) renderRequests(state.data); });
     addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.tab === 'settings') { e.preventDefault(); saveSettings(); } });
 
-    function setupTimer() {
-      clearInterval(state.refreshTimer);
-      if (document.getElementById('auto-refresh-toggle').checked) {
-        state.refreshTimer = setInterval(() => { if (state.tab !== 'settings' && state.tab !== 'playground') fetchState(); }, 5000);
+    document.getElementById('auto-refresh-toggle').addEventListener('change', () => {
+      if (shouldAutoPoll()) scheduleNextPoll();
+      else cancelNextPoll();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        cancelNextPoll();
+      } else if (shouldAutoPoll()) {
+        if (state.tab !== 'settings' && state.tab !== 'playground') {
+          fetchState({ fromPoll: true });
+        } else {
+          scheduleNextPoll();
+        }
       }
-    }
-    document.getElementById('auto-refresh-toggle').addEventListener('change', setupTimer);
+    });
 
     renderHeader();
     fetchState({ forceSettings: true });
-    setupTimer();
   </script>
 </body>
 </html>

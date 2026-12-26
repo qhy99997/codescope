@@ -9,13 +9,12 @@ import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,45 @@ _MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]*)\s+(.+?)\s*$")
 _GEMINI_512K_PREFIXES = ("gemini-4-", "gemini-helium", "gemini-pro-orchestrator")
 _ALLOWED_AGY_BASENAMES: frozenset[str] = frozenset({"agy", "agy.exe"})
 _FORBIDDEN_SCRIPT_EXTS: frozenset[str] = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js", ".jse", ".msc", ".hta", ".sh"})
+
+_SESSION_INVALID_MARKERS: tuple[str, ...] = (
+    "session not found",
+    "conversation not found",
+    "conversation expired",
+    "invalid conversation",
+    "no such conversation",
+    "failed to resume",
+)
+_TERMINAL_ERROR_MARKERS: tuple[str, ...] = (
+    "not logged in",
+    "unauthorized",
+    "unauthenticated",
+    "login",
+    "quota",
+    "credit",
+    "limit exceeded",
+    "exhausted",
+    "invalid model",
+    "model not found",
+    "unknown model",
+    "unknown agent",
+    "context length",
+    "too long",
+    "token limit",
+    "timed out",
+    "timeout",
+    "workspace stopped",
+)
+_TERMINAL_HTTP_RE = re.compile(r"\b(?:401|403|429)\b")
+_RETRYABLE_ERROR_MARKERS: tuple[str, ...] = (
+    "stream closed",
+    "i/o error",
+    "exited prematurely",
+    "connection reset",
+    "temporarily unavailable",
+    "broken pipe",
+)
+_RETRYABLE_HTTP_RE = re.compile(r"\b(?:500|502|503|504)\b")
 
 _SESSION_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agy_sessions (
@@ -67,10 +105,43 @@ def _creationflags() -> int:
     return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
+def _is_session_invalid_error(error_message: str) -> bool:
+    """Return True when `error_message` indicates a deleted/expired/unresumable agy conversation."""
+    low = (error_message or "").lower()
+    return any(marker in low for marker in _SESSION_INVALID_MARKERS)
+
+
+def _is_terminal_agy_error(error_message: str) -> bool:
+    """Return True for non-retryable terminal errors (auth, quota, invalid model/agent, context limit, timeout, stopped)."""
+    low = (error_message or "").lower()
+    if any(marker in low for marker in _TERMINAL_ERROR_MARKERS):
+        return True
+    if _TERMINAL_HTTP_RE.search(low):
+        return True
+    return False
+
+
+def _is_retryable_agy_error(error_message: str) -> bool:
+    """Return True only for transient pipe/I/O/stream EOF or temporary 5xx errors (never for terminal errors)."""
+    low = (error_message or "").lower()
+    if not low or _is_terminal_agy_error(low):
+        return False
+    if any(marker in low for marker in _RETRYABLE_ERROR_MARKERS):
+        return True
+    if _RETRYABLE_HTTP_RE.search(low):
+        return True
+    return False
+
+
+def _is_unc_or_device_path(raw: str) -> bool:
+    """Return True for UNC/network/device paths regardless of slash direction (e.g., \\\\, //, \\/, /\\)."""
+    return raw.replace("/", "\\").startswith("\\\\")
+
+
 def _is_allowed_agy_binary(path: Path) -> bool:
-    """Return True iff `path` is a safe local `agy` native executable (not UNC, not script shim)."""
+    """Return True iff `path` is a safe local `agy` native executable (not UNC/device, not script shim)."""
     raw = str(path)
-    if raw.startswith(("\\\\", "//")):
+    if _is_unc_or_device_path(raw):
         return False
     name_low = path.name.lower()
     if name_low not in _ALLOWED_AGY_BASENAMES:
@@ -84,9 +155,84 @@ def _is_allowed_agy_binary(path: Path) -> bool:
     return True
 
 
+def _known_official_agy_paths() -> list[Path]:
+    """Return platform-standard local install locations for the native `agy` binary."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
+        candidates.append(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
+    else:
+        candidates.append(Path.home() / ".local" / "bin" / "agy")
+        candidates.append(Path("/usr/local/bin/agy"))
+    return candidates
+
+
+def _find_agy_in_safe_path(exe_name: str = "agy") -> str | None:
+    """Search explicit absolute PATH entries for `agy`, never consulting CWD, relative entries, or UNC paths."""
+    cleaned_name = (exe_name or "agy").strip()
+    if cleaned_name.lower() not in _ALLOWED_AGY_BASENAMES:
+        return None
+    if os.name == "nt":
+        names = ["agy.exe"] if cleaned_name.lower() == "agy.exe" else ["agy.exe", "agy"]
+    else:
+        names = [cleaned_name]
+
+    try:
+        cwd_norm = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        cwd_norm = ""
+
+    raw_path = os.environ.get("PATH", "")
+    for raw_entry in raw_path.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry or entry in {".", "./", ".\\"}:
+            continue
+        if _is_unc_or_device_path(entry):
+            continue
+        entry_path = Path(entry)
+        if not entry_path.is_absolute():
+            continue
+        try:
+            entry_resolved = entry_path.resolve()
+        except OSError:
+            continue
+        if _is_unc_or_device_path(str(entry_resolved)):
+            continue
+        if cwd_norm and os.path.normcase(str(entry_resolved)) == cwd_norm:
+            continue
+        for fname in names:
+            cand_path = entry_resolved / fname
+            if _is_unc_or_device_path(str(cand_path)):
+                continue
+            if _is_allowed_agy_binary(cand_path):
+                try:
+                    resolved = cand_path.resolve()
+                except OSError:
+                    continue
+                if _is_allowed_agy_binary(resolved):
+                    return str(resolved)
+    return None
+
+
 def _build_agy_exec_prefix(agy_bin: str) -> list[str]:
     """Return argv prefix to invoke the resolved agy binary (test seam for deterministic unit tests)."""
     return [agy_bin]
+
+
+def _resolve_from_official_paths() -> str | None:
+    for path in _known_official_agy_paths():
+        if _is_unc_or_device_path(str(path)):
+            continue
+        if _is_allowed_agy_binary(path):
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if _is_allowed_agy_binary(resolved):
+                return str(resolved)
+    return None
 
 
 def resolve_agy_binary(configured: str = "") -> str | None:
@@ -97,41 +243,35 @@ def resolve_agy_binary(configured: str = "") -> str | None:
             validated = validate_agy_bin_path(cand)
         except ValueError:
             return None
-        if not validated:
+        if not validated or _is_unc_or_device_path(validated):
             return None
         expanded = Path(validated).expanduser()
+        if _is_unc_or_device_path(str(expanded)):
+            return None
         if expanded.is_absolute():
-            resolved = expanded.resolve()
+            try:
+                resolved = expanded.resolve()
+            except OSError:
+                return None
             return str(resolved) if _is_allowed_agy_binary(resolved) else None
-        # Only allow bare `agy` / `agy.exe` lookups via PATH (no relative paths or arbitrary names)
+        # Only allow bare `agy` / `agy.exe` lookups via safe PATH entries and known official paths
         if expanded.name.lower() not in _ALLOWED_AGY_BASENAMES or len(expanded.parts) != 1:
             return None
-        found = shutil.which(expanded.name)
+        found = _find_agy_in_safe_path(expanded.name)
         if found:
-            resolved = Path(found).resolve()
-            return str(resolved) if _is_allowed_agy_binary(resolved) else None
-        return None
+            return found
+        return _resolve_from_official_paths()
 
-    in_path = shutil.which("agy")
-    if in_path:
-        resolved = Path(in_path).resolve()
-        if _is_allowed_agy_binary(resolved):
-            return str(resolved)
-
-    candidates: list[Path] = []
     if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-        if local_app_data:
-            candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
-        candidates.append(Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe")
-    else:
-        candidates.append(Path.home() / ".local" / "bin" / "agy")
-        candidates.append(Path("/usr/local/bin/agy"))
+        official = _resolve_from_official_paths()
+        if official:
+            return official
+        return _find_agy_in_safe_path("agy")
 
-    for path in candidates:
-        if _is_allowed_agy_binary(path):
-            return str(path.resolve())
-    return None
+    in_path = _find_agy_in_safe_path("agy")
+    if in_path:
+        return in_path
+    return _resolve_from_official_paths()
 
 
 def _ensure_clean_agy_cwd(data_dir: Path) -> Path:
@@ -249,18 +389,18 @@ def split_utf8_chunks(text: str, max_bytes: int = _AGY_CHUNK_TARGET_BYTES) -> li
             # Hard-split an oversized single line cleanly on UTF-8 codepoint boundaries
             raw_b = line.encode("utf-8")
             pos = 0
-            while pos < len(raw_b):
-                end = min(len(raw_b), pos + max_bytes)
-                while end > pos and (raw_b[end - 1] & 0xC0) == 0x80:
-                    end -= 1
+            total_b = len(raw_b)
+            while pos < total_b:
+                end = min(total_b, pos + max_bytes)
+                if end < total_b:
+                    while end > pos and (raw_b[end] & 0xC0) == 0x80:
+                        end -= 1
                 if end == pos:
-                    end = min(len(raw_b), pos + max_bytes)
-                # Ensure we never slice in the middle of a multi-byte sequence
-                piece = raw_b[pos:end].decode("utf-8", errors="ignore")
-                if not piece:
-                    end = min(len(raw_b), pos + max_bytes + 4)
-                    piece = raw_b[pos:end].decode("utf-8", errors="replace")
-                chunks.append(piece)
+                    # Single UTF-8 codepoint exceeds max_bytes (e.g. max_bytes < 4): advance past full codepoint
+                    end = pos + 1
+                    while end < total_b and (raw_b[end] & 0xC0) == 0x80:
+                        end += 1
+                chunks.append(raw_b[pos:end].decode("utf-8"))
                 pos = end
             continue
 
@@ -619,6 +759,7 @@ class _AgyStreamWorker:
         self.data_dir_key = data_dir_key or (_norm_ws(data_dir) if data_dir is not None else "")
         self.last_used_at = time.monotonic()
         self.proc: asyncio.subprocess.Process | None = None
+        self._closed: bool = False
         self._stderr_chunks: list[str] = []
         self._stderr_task: asyncio.Task[None] | None = None
         self._on_register = on_register
@@ -629,6 +770,8 @@ class _AgyStreamWorker:
         return self.proc is not None and self.proc.returncode is None
 
     async def start(self) -> None:
+        if self._closed:
+            raise asyncio.CancelledError("Worker closed before spawn")
         if self.alive:
             return
         cmd = [
@@ -650,7 +793,7 @@ class _AgyStreamWorker:
         if self._on_register is not None:
             self._on_register(self)
         try:
-            self.proc = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self.cwd),
                 stdin=asyncio.subprocess.PIPE,
@@ -663,6 +806,31 @@ class _AgyStreamWorker:
             if self._on_unregister is not None:
                 self._on_unregister(self)
             raise
+        if self._closed:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            try:
+                if proc.returncode is None:
+                    proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except BaseException:
+                pass
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            if self._on_unregister is not None:
+                self._on_unregister(self)
+            raise asyncio.CancelledError("Worker closed during spawn")
+        self.proc = proc
         self._stderr_task = asyncio.create_task(self._drain_stderr())
 
     async def _drain_stderr(self) -> None:
@@ -739,7 +907,7 @@ class _AgyStreamWorker:
         try:
             await asyncio.wait_for(_exchange(), timeout=max(5.0, float(timeout_seconds)))
         except asyncio.CancelledError:
-            self.kill_sync()
+            self.signal_kill()
             try:
                 await asyncio.shield(self.close(force=True))
             except BaseException:
@@ -748,24 +916,32 @@ class _AgyStreamWorker:
         except asyncio.TimeoutError:
             llm_ms = (time.perf_counter() - t0) * 1000.0
             await self.close(force=True)
+            pt, ct, ot = extract_agy_turn_usage(step_usages, None)
             return AgyTurnResult(
                 ok=False,
                 text="",
                 conversation_id="",
                 error_message=f"agy CLI timed out after {timeout_seconds:.0f}s",
                 llm_ms=llm_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
             )
         except (OSError, ValueError) as exc:
             llm_ms = (time.perf_counter() - t0) * 1000.0
             err_tail = self.stderr_tail()
             await self.close(force=True)
             detail = f"{exc} ({err_tail})" if err_tail else str(exc)
+            pt, ct, ot = extract_agy_turn_usage(step_usages, None)
             return AgyTurnResult(
                 ok=False,
                 text="",
                 conversation_id="",
                 error_message=f"agy CLI I/O error: {detail}",
                 llm_ms=llm_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
             )
 
         llm_ms = (time.perf_counter() - t0) * 1000.0
@@ -776,12 +952,16 @@ class _AgyStreamWorker:
             rc = self.proc.returncode if self.proc is not None else None
             await self.close(force=True)
             detail = err_tail or f"process exited prematurely (rc={rc})"
+            pt, ct, ot = extract_agy_turn_usage(step_usages, None)
             return AgyTurnResult(
                 ok=False,
                 text="",
                 conversation_id="",
                 error_message=f"agy CLI stream closed without result: {detail}",
                 llm_ms=llm_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
             )
 
         if seen_cid:
@@ -798,12 +978,16 @@ class _AgyStreamWorker:
             stderr_extra = self.stderr_tail()
             if stderr_extra and stderr_extra not in err_msg:
                 err_msg = f"{err_msg} ({stderr_extra})"
+            pt, ct, ot = extract_agy_turn_usage(step_usages, result_obj.get("usage"))
             return AgyTurnResult(
                 ok=False,
                 text="",
                 conversation_id=self.conversation_id,
                 error_message=err_msg,
                 llm_ms=llm_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
             )
 
         response_text = str(result_obj.get("response") or "").strip()
@@ -819,6 +1003,7 @@ class _AgyStreamWorker:
         )
 
     async def close(self, *, force: bool = False) -> None:
+        self._closed = True
         proc = self.proc
         self.proc = None
         try:
@@ -831,13 +1016,25 @@ class _AgyStreamWorker:
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=3.0)
                     except asyncio.TimeoutError:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                         try:
                             await asyncio.wait_for(proc.wait(), timeout=2.0)
                         except asyncio.TimeoutError:
                             pass
-                elif proc.returncode is None:
-                    proc.kill()
+                else:
+                    if proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except Exception:
+                            pass
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except asyncio.TimeoutError:
@@ -856,7 +1053,26 @@ class _AgyStreamWorker:
                 pass
             self._stderr_task = None
 
+        if proc is not None:
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+
+    def signal_kill(self) -> None:
+        """Send immediate kill signal while preserving `self.proc` so async `close()` can reap & clean up."""
+        self._closed = True
+        proc = self.proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def kill_sync(self) -> None:
+        self._closed = True
         proc = self.proc
         self.proc = None
         if proc is not None and proc.returncode is None:
@@ -866,6 +1082,13 @@ class _AgyStreamWorker:
                 pass
         if self._on_unregister is not None:
             self._on_unregister(self)
+
+
+@dataclass
+class _PoolEntry:
+    worker: _AgyStreamWorker | None
+    lock: asyncio.Lock
+    refs: int = 0
 
 
 class AgyWorkerPool:
@@ -879,8 +1102,8 @@ class AgyWorkerPool:
         self._idle_close_seconds: float = 2400.0
         # Lock-guarded registry of ALL spawned workers (including in-flight Turn-1/resume/probe workers)
         self._active_workers: set[_AgyStreamWorker] = set()
-        # Accessed strictly on self._loop: pool_key -> (worker, asyncio.Lock)
-        self._entries: dict[str, tuple[_AgyStreamWorker | None, asyncio.Lock]] = {}
+        # Accessed strictly on self._loop: pool_key -> _PoolEntry
+        self._entries: dict[str, _PoolEntry] = {}
         self._reaper_task: asyncio.Task[None] | None = None
 
     def _register_worker(self, worker: _AgyStreamWorker) -> None:
@@ -947,26 +1170,38 @@ class AgyWorkerPool:
     def _make_pool_key(data_dir: Path, session_key: str) -> str:
         return f"{_norm_ws(data_dir)}::{session_key}"
 
-    def _get_lock_and_worker_on_loop(self, pool_key: str) -> tuple[asyncio.Lock, _AgyStreamWorker | None]:
-        if pool_key not in self._entries:
-            self._entries[pool_key] = (None, asyncio.Lock())
-        worker, lock = self._entries[pool_key]
-        return lock, worker
-
-    def _set_worker_on_loop(self, pool_key: str, worker: _AgyStreamWorker | None) -> None:
-        if pool_key in self._entries:
-            _, lock = self._entries[pool_key]
-            self._entries[pool_key] = (worker, lock)
-        elif worker is not None:
-            self._entries[pool_key] = (worker, asyncio.Lock())
+    @asynccontextmanager
+    async def _acquire_entry_on_loop(self, pool_key: str) -> AsyncIterator[_PoolEntry]:
+        entry = self._entries.get(pool_key)
+        if entry is None:
+            entry = _PoolEntry(worker=None, lock=asyncio.Lock(), refs=0)
+            self._entries[pool_key] = entry
+        entry.refs += 1
+        acquired = False
+        try:
+            await entry.lock.acquire()
+            acquired = True
+            yield entry
+        finally:
+            if acquired:
+                entry.lock.release()
+            entry.refs -= 1
+            if (
+                entry.refs == 0
+                and entry.worker is None
+                and not entry.lock.locked()
+                and self._entries.get(pool_key) is entry
+            ):
+                self._entries.pop(pool_key, None)
 
     async def _reap_idle_on_loop(self, idle_seconds: float) -> int:
         now = time.monotonic()
         running_cache: dict[str, set[str] | None] = {}
         to_close: list[_AgyStreamWorker] = []
-        for key, (worker, lock) in list(self._entries.items()):
-            if lock.locked():
+        for key, entry in list(self._entries.items()):
+            if entry.refs > 0 or entry.lock.locked():
                 continue
+            worker = entry.worker
             if worker is None:
                 self._entries.pop(key, None)
                 continue
@@ -982,6 +1217,7 @@ class AgyWorkerPool:
                     ws_inactive = worker.workspace_key not in running_keys
             is_idle_expired = idle_seconds > 0 and (now - worker.last_used_at) >= idle_seconds
             if not worker.alive or ws_inactive or is_idle_expired:
+                entry.worker = None
                 self._entries.pop(key, None)
                 to_close.append(worker)
         if to_close:
@@ -1014,7 +1250,8 @@ class AgyWorkerPool:
 
     async def _close_workspace_workers_on_loop(self, ws_norm: str, dd_norm: str | None) -> int:
         to_close: list[_AgyStreamWorker] = []
-        for key, (worker, lock) in list(self._entries.items()):
+        for key, entry in list(self._entries.items()):
+            worker = entry.worker
             if worker is not None:
                 matched = worker.workspace_key == ws_norm and (dd_norm is None or worker.data_dir_key == dd_norm)
             else:
@@ -1025,9 +1262,8 @@ class AgyWorkerPool:
                 )
             if not matched:
                 continue
-            if lock.locked():
-                self._entries[key] = (None, lock)
-            else:
+            entry.worker = None
+            if entry.refs == 0 and not entry.lock.locked():
                 self._entries.pop(key, None)
             if worker is not None:
                 to_close.append(worker)
@@ -1068,7 +1304,8 @@ class AgyWorkerPool:
 
     async def _close_all_on_loop(self, *, dd_norm: str | None = None) -> int:
         to_close: list[_AgyStreamWorker] = []
-        for key, (worker, lock) in list(self._entries.items()):
+        for key, entry in list(self._entries.items()):
+            worker = entry.worker
             if dd_norm is not None:
                 matched = (
                     worker.data_dir_key == dd_norm
@@ -1077,9 +1314,8 @@ class AgyWorkerPool:
                 )
                 if not matched:
                     continue
-            if lock.locked():
-                self._entries[key] = (None, lock)
-            else:
+            entry.worker = None
+            if entry.refs == 0 and not entry.lock.locked():
                 self._entries.pop(key, None)
             if worker is not None:
                 to_close.append(worker)
@@ -1193,13 +1429,12 @@ class AgyWorkerPool:
         clean_cwd = _ensure_clean_agy_cwd(data_dir)
         max_turns = max(1, int(config.api.agy_max_session_turns))
 
-        lock, _ = self._get_lock_and_worker_on_loop(pool_key)
-        async with lock:
-            _, warm_worker = self._get_lock_and_worker_on_loop(pool_key)
+        async with self._acquire_entry_on_loop(pool_key) as entry:
+            warm_worker = entry.worker
             if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
                 if warm_worker is not None:
                     await warm_worker.close(force=True)
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
                 return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; request aborted.")
             saved = store.get(skey)
 
@@ -1209,6 +1444,11 @@ class AgyWorkerPool:
                 and saved.turn_count < max_turns
                 and bool(saved.conversation_id)
             )
+
+            total_llm_ms = 0.0
+            total_prompt_tokens = 0
+            total_cached_tokens = 0
+            total_completion_tokens = 0
 
             # Attempt 1: reuse warm or persisted conversation if prefix is unchanged and turn budget allows
             if can_resume:
@@ -1235,7 +1475,7 @@ class AgyWorkerPool:
                 else:
                     if warm_worker is not None:
                         await warm_worker.close()
-                        self._set_worker_on_loop(pool_key, None)
+                        entry.worker = None
                     worker = _AgyStreamWorker(
                         agy_bin=agy_bin,
                         cwd=clean_cwd,
@@ -1254,15 +1494,23 @@ class AgyWorkerPool:
                     res = await _send_message_sequence(
                         worker, followup_messages, timeout_seconds=config.api.timeout_seconds
                     )
+                    total_llm_ms += res.llm_ms
+                    total_prompt_tokens += res.prompt_tokens
+                    total_cached_tokens += res.cached_tokens
+                    total_completion_tokens += res.completion_tokens
+
                     if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
                         await worker.close(force=True)
-                        self._set_worker_on_loop(pool_key, None)
+                        entry.worker = None
                         return AgyTurnResult(
                             ok=False,
                             text="",
                             conversation_id=saved.conversation_id,
                             error_message="Workspace stopped during request.",
-                            llm_ms=res.llm_ms,
+                            llm_ms=total_llm_ms,
+                            prompt_tokens=total_prompt_tokens,
+                            cached_tokens=total_cached_tokens,
+                            completion_tokens=total_completion_tokens,
                         )
                     if res.ok:
                         new_seq = saved.mutation_seq + 1
@@ -1284,36 +1532,58 @@ class AgyWorkerPool:
                             )
                         )
                         if keep_warm and new_turn < max_turns:
-                            self._set_worker_on_loop(pool_key, worker)
+                            entry.worker = worker
                         else:
                             await worker.close()
-                            self._set_worker_on_loop(pool_key, None)
+                            entry.worker = None
+                        res.llm_ms = total_llm_ms
+                        res.prompt_tokens = total_prompt_tokens
+                        res.cached_tokens = total_cached_tokens
+                        res.completion_tokens = total_completion_tokens
                         res.resumed_session = True
                         res.session_turn = new_turn
                         return res
                 except BaseException:
-                    self._set_worker_on_loop(pool_key, None)
-                    worker.kill_sync()
+                    entry.worker = None
+                    worker.signal_kill()
                     try:
                         await asyncio.shield(worker.close(force=True))
                     except BaseException:
                         pass
                     raise
 
-                # Resume failed (e.g. deleted conversation or crashed pipe): cleanly fall back to fresh Turn 1
+                await worker.close(force=True)
+                entry.worker = None
+
+                # Only delete saved session & rotate to fresh Turn 1 for invalid/missing session
+                # or transient pipe/5xx errors; preserve session on terminal errors (auth/quota/timeout/context-limit).
+                can_rotate = _is_session_invalid_error(res.error_message) or _is_retryable_agy_error(
+                    res.error_message
+                )
+                if not can_rotate:
+                    logger.warning(
+                        "agy_cli resume failed for %s (reused_live=%s): %s; preserving saved session",
+                        module_id,
+                        reused_live,
+                        res.error_message,
+                    )
+                    res.llm_ms = total_llm_ms
+                    res.prompt_tokens = total_prompt_tokens
+                    res.cached_tokens = total_cached_tokens
+                    res.completion_tokens = total_completion_tokens
+                    return res
+
                 logger.warning(
                     "agy_cli resume failed for %s (reused_live=%s): %s; rotating to fresh session",
                     module_id,
                     reused_live,
                     res.error_message,
                 )
-                await worker.close(force=True)
-                self._set_worker_on_loop(pool_key, None)
                 store.delete(skey)
             else:
                 if warm_worker is not None:
                     await warm_worker.close()
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
 
             # Fresh Turn 1 with full 4-layer prompt (auto-chunked when > 160KB to prevent agy truncation)
             turn1_messages = build_agy_turn1_messages(assembled, prompt_question)
@@ -1321,8 +1591,16 @@ class AgyWorkerPool:
             last_res: AgyTurnResult | None = None
             for attempt in range(retries + 1):
                 if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
-                    self._set_worker_on_loop(pool_key, None)
-                    return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; request aborted.")
+                    entry.worker = None
+                    return AgyTurnResult(
+                        ok=False,
+                        text="",
+                        error_message="Workspace stopped; request aborted.",
+                        llm_ms=total_llm_ms,
+                        prompt_tokens=total_prompt_tokens,
+                        cached_tokens=total_cached_tokens,
+                        completion_tokens=total_completion_tokens,
+                    )
                 fresh_worker = _AgyStreamWorker(
                     agy_bin=agy_bin,
                     cwd=clean_cwd,
@@ -1338,15 +1616,23 @@ class AgyWorkerPool:
                     res = await _send_message_sequence(
                         fresh_worker, turn1_messages, timeout_seconds=config.api.timeout_seconds
                     )
+                    total_llm_ms += res.llm_ms
+                    total_prompt_tokens += res.prompt_tokens
+                    total_cached_tokens += res.cached_tokens
+                    total_completion_tokens += res.completion_tokens
                     last_res = res
+
                     if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
                         await fresh_worker.close(force=True)
-                        self._set_worker_on_loop(pool_key, None)
+                        entry.worker = None
                         return AgyTurnResult(
                             ok=False,
                             text="",
                             error_message="Workspace stopped during request.",
-                            llm_ms=res.llm_ms,
+                            llm_ms=total_llm_ms,
+                            prompt_tokens=total_prompt_tokens,
+                            cached_tokens=total_cached_tokens,
+                            completion_tokens=total_completion_tokens,
                         )
                     if res.ok:
                         fresh_worker.mutation_seq = 1
@@ -1367,16 +1653,20 @@ class AgyWorkerPool:
                                 )
                             )
                         if keep_warm and res.conversation_id and 1 < max_turns:
-                            self._set_worker_on_loop(pool_key, fresh_worker)
+                            entry.worker = fresh_worker
                         else:
                             await fresh_worker.close()
-                            self._set_worker_on_loop(pool_key, None)
+                            entry.worker = None
+                        res.llm_ms = total_llm_ms
+                        res.prompt_tokens = total_prompt_tokens
+                        res.cached_tokens = total_cached_tokens
+                        res.completion_tokens = total_completion_tokens
                         res.resumed_session = False
                         res.session_turn = 1
                         return res
                 except BaseException:
-                    self._set_worker_on_loop(pool_key, None)
-                    fresh_worker.kill_sync()
+                    entry.worker = None
+                    fresh_worker.signal_kill()
                     try:
                         await asyncio.shield(fresh_worker.close(force=True))
                     except BaseException:
@@ -1384,11 +1674,17 @@ class AgyWorkerPool:
                     raise
 
                 await fresh_worker.close(force=True)
-                if attempt < retries:
-                    delay = min(30.0, max(0.5, float(config.api.retry_base_seconds) * (2**attempt)))
+                if attempt < retries and _is_retryable_agy_error(res.error_message):
+                    delay = min(30.0, max(0.05, float(config.api.retry_base_seconds) * (2**attempt)))
                     await asyncio.sleep(delay)
+                else:
+                    break
 
             assert last_res is not None
+            last_res.llm_ms = total_llm_ms
+            last_res.prompt_tokens = total_prompt_tokens
+            last_res.cached_tokens = total_cached_tokens
+            last_res.completion_tokens = total_completion_tokens
             return last_res
 
     async def probe_module_cache(
@@ -1443,13 +1739,12 @@ class AgyWorkerPool:
         clean_cwd = _ensure_clean_agy_cwd(data_dir)
         max_turns = max(1, int(config.api.agy_max_session_turns))
 
-        lock, _ = self._get_lock_and_worker_on_loop(pool_key)
-        async with lock:
-            _, warm_worker = self._get_lock_and_worker_on_loop(pool_key)
+        async with self._acquire_entry_on_loop(pool_key) as entry:
+            warm_worker = entry.worker
             if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
                 if warm_worker is not None:
                     await warm_worker.close(force=True)
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
                 return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; probe aborted.")
             saved = store.get(skey)
             if saved is None or not saved.conversation_id or saved.prefix_hash != prefix_hash:
@@ -1461,7 +1756,7 @@ class AgyWorkerPool:
             if saved.turn_count >= max_turns:
                 if warm_worker is not None:
                     await warm_worker.close()
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
                 return AgyTurnResult(
                     ok=False,
                     text="",
@@ -1503,13 +1798,16 @@ class AgyWorkerPool:
                 )
                 if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
                     await probe_worker.close(force=True)
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
                     return AgyTurnResult(
                         ok=False,
                         text="",
                         conversation_id=saved.conversation_id,
                         error_message="Workspace stopped during probe.",
                         llm_ms=res.llm_ms,
+                        prompt_tokens=res.prompt_tokens,
+                        cached_tokens=res.cached_tokens,
+                        completion_tokens=res.completion_tokens,
                     )
                 if res.ok:
                     new_seq = saved.mutation_seq + 1
@@ -1533,19 +1831,19 @@ class AgyWorkerPool:
                     res.session_turn = saved.turn_count
                 elif reused_live:
                     await probe_worker.close(force=True)
-                    self._set_worker_on_loop(pool_key, None)
+                    entry.worker = None
                 return res
             except BaseException:
                 if reused_live:
-                    self._set_worker_on_loop(pool_key, None)
-                probe_worker.kill_sync()
+                    entry.worker = None
+                probe_worker.signal_kill()
                 try:
                     await asyncio.shield(probe_worker.close(force=True))
                 except BaseException:
                     pass
                 raise
             finally:
-                if not reused_live:
+                if not reused_live and (probe_worker.proc is not None or probe_worker._stderr_task is not None):
                     await probe_worker.close()
 
 
@@ -1599,7 +1897,7 @@ async def run_agy_oneshot_async(
         completed_cleanly = True
         return res
     except asyncio.CancelledError:
-        worker.kill_sync()
+        worker.signal_kill()
         try:
             await asyncio.shield(worker.close(force=True))
         except BaseException:

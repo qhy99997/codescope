@@ -19,9 +19,11 @@ import asyncio
 import json
 import logging
 import os
-import tempfile
+import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,8 +33,9 @@ from codescope import get_data_dir
 from codescope.config import CodeScopeConfig, load_config
 from codescope.llm_client import ExpertAnswer, is_backend_configured, probe_module_cache_async
 from codescope.prompt_builder import get_git_dirty_files
-from codescope.sharder import ensure_shard_plan
-from codescope.snapshot import prepare_workspace_context
+from codescope.scanner import scan_workspace
+from codescope.sharder import load_shard_plan
+from codescope.snapshot import load_baseline_snapshot, prepare_workspace_context, snapshot_known_files
 from codescope.telemetry import TelemetryStore
 from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore, normalize_workspace_key
 
@@ -41,6 +44,42 @@ logger = logging.getLogger("codescope.keepalive")
 ProbeFn = Callable[[str, str, CodeScopeConfig, TelemetryStore], Awaitable[ExpertAnswer]]
 
 _norm_ws = normalize_workspace_key
+
+_DEFAULT_PROBE_LEASE_SECONDS = 120.0
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS keepalive_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS keepalive_providers (
+    provider_key TEXT PRIMARY KEY,
+    mode TEXT NOT NULL DEFAULT 'probing_up',
+    current_interval_min INTEGER NOT NULL DEFAULT 30,
+    last_confirmed_hit_min INTEGER,
+    failed_upper_min INTEGER,
+    consecutive_locked_misses INTEGER NOT NULL DEFAULT 0,
+    last_probe_at REAL NOT NULL DEFAULT 0.0,
+    last_probe_result TEXT NOT NULL DEFAULT '等待首次闲置探测',
+    total_probes INTEGER NOT NULL DEFAULT 0,
+    total_hits INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS keepalive_experts (
+    expert_key TEXT PRIMARY KEY,
+    workspace_path TEXT NOT NULL,
+    module_id TEXT NOT NULL,
+    provider_key TEXT NOT NULL,
+    last_real_ask_at REAL NOT NULL DEFAULT 0.0,
+    last_activity_at REAL NOT NULL DEFAULT 0.0,
+    refreshes_since_real_ask INTEGER NOT NULL DEFAULT 0,
+    paused_after_miss INTEGER NOT NULL DEFAULT 0,
+    last_hit_rate REAL NOT NULL DEFAULT 0.0,
+    probe_in_flight_until REAL NOT NULL DEFAULT 0.0
+);
+"""
+
+_DB_INIT_LOCK = threading.Lock()
+_DB_INITIALIZED: set[str] = set()
 
 
 def make_provider_key(base_url: str, model: str) -> str:
@@ -83,10 +122,20 @@ class TrackedExpertState:
     refreshes_since_real_ask: int = 0
     paused_after_miss: bool = False
     last_hit_rate: float = 0.0
+    probe_in_flight_until: float = 0.0
+
+
+def _is_stale_idle(idle_sec: float, threshold_sec: float, provider: ProviderTTLState) -> bool:
+    """Return True if an expert is obviously stale (e.g. after PC sleep) and would waste a cold-miss probe."""
+    if idle_sec >= max(threshold_sec * 1.5, threshold_sec + 300.0):
+        return True
+    if provider.failed_upper_min is not None and idle_sec >= provider.failed_upper_min * 60.0:
+        return True
+    return False
 
 
 class KeepAliveManager:
-    """Thread-safe adaptive cache TTL discovery & keep-alive manager."""
+    """Cross-process SQLite WAL adaptive cache TTL discovery & keep-alive manager."""
 
     def __init__(
         self,
@@ -96,57 +145,341 @@ class KeepAliveManager:
         probe_fn: ProbeFn | None = None,
     ) -> None:
         self.data_dir = get_data_dir(data_dir)
+        self.db_path = self.data_dir / "keepalive.db"
         self.state_path = self.data_dir / "keepalive_state.json"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self._now = now_fn or time.time
         self._probe_fn = probe_fn or self._default_probe
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
         self.global_last_real_ask_at: float = 0.0
         self.providers: dict[str, ProviderTTLState] = {}
         self.experts: dict[str, TrackedExpertState] = {}
-        self._load_state()
+        self._init_db()
+        with self._lock:
+            self._load_state_locked()
 
-    def _load_state(self) -> None:
+    def _init_db(self) -> None:
+        db_key = os.path.normcase(str(self.db_path.resolve()))
+        if db_key in _DB_INITIALIZED and self.db_path.is_file():
+            return
+        with _DB_INIT_LOCK:
+            if db_key in _DB_INITIALIZED and self.db_path.is_file():
+                return
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            for attempt in range(6):
+                conn: sqlite3.Connection | None = None
+                try:
+                    conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA busy_timeout=10000;")
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.execute("PRAGMA synchronous=NORMAL;")
+                    conn.executescript(_SCHEMA_SQL)
+                    existing = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(keepalive_experts)").fetchall()
+                    }
+                    if "probe_in_flight_until" not in existing:
+                        try:
+                            conn.execute(
+                                "ALTER TABLE keepalive_experts "
+                                "ADD COLUMN probe_in_flight_until REAL NOT NULL DEFAULT 0.0"
+                            )
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                    self._migrate_legacy_json_if_needed(conn)
+                    _DB_INITIALIZED.add(db_key)
+                    return
+                except sqlite3.OperationalError as exc:
+                    if attempt >= 5 or ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()):
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+                finally:
+                    if conn is not None:
+                        conn.close()
+
+    def _migrate_legacy_json_if_needed(self, conn: sqlite3.Connection) -> None:
+        """Import legacy keepalive_state.json once when initializing an empty keepalive.db."""
         if not self.state_path.is_file():
             return
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return
-            self.global_last_real_ask_at = float(raw.get("global_last_real_ask_at", 0.0) or 0.0)
-            self.providers = {}
-            for k, v in (raw.get("providers") or {}).items():
-                if isinstance(v, dict):
-                    self.providers[k] = ProviderTTLState(**v)
-            self.experts = {}
-            for k, v in (raw.get("experts") or {}).items():
-                if isinstance(v, dict):
-                    self.experts[k] = TrackedExpertState(**v)
         except Exception as exc:
-            logger.debug("Failed to load keepalive_state.json: %s", exc)
+            logger.debug("Skipping legacy keepalive_state.json migration: %s", exc)
+            return
+        if not isinstance(raw, dict):
+            return
 
-    def _save_state_locked(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "version": 1,
-            "global_last_real_ask_at": self.global_last_real_ask_at,
-            "providers": {k: asdict(v) for k, v in self.providers.items()},
-            "experts": {k: asdict(v) for k, v in self.experts.items()},
-        }
-        fd, tmp_name = tempfile.mkstemp(prefix=".keepalive_", suffix=".tmp", dir=str(self.data_dir))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-            os.replace(tmp_name, self.state_path)
-        finally:
-            if os.path.exists(tmp_name):
+            global_ts = float(raw.get("global_last_real_ask_at", 0.0) or 0.0)
+            raw_providers = raw.get("providers")
+            if raw_providers is not None and not isinstance(raw_providers, dict):
+                raise TypeError(f"Expected dict for legacy providers, got {type(raw_providers).__name__}")
+            raw_experts = raw.get("experts")
+            if raw_experts is not None and not isinstance(raw_experts, dict):
+                raise TypeError(f"Expected dict for legacy experts, got {type(raw_experts).__name__}")
+
+            migrated_providers: list[ProviderTTLState] = []
+            for k, v in (raw_providers or {}).items():
+                if not isinstance(v, dict):
+                    continue
+                migrated_providers.append(
+                    ProviderTTLState(
+                        provider_key=str(v.get("provider_key") or k),
+                        mode=str(v.get("mode") or "probing_up"),
+                        current_interval_min=int(v.get("current_interval_min", 30)),
+                        last_confirmed_hit_min=(
+                            int(v["last_confirmed_hit_min"])
+                            if v.get("last_confirmed_hit_min") is not None
+                            else None
+                        ),
+                        failed_upper_min=(
+                            int(v["failed_upper_min"]) if v.get("failed_upper_min") is not None else None
+                        ),
+                        consecutive_locked_misses=int(v.get("consecutive_locked_misses", 0) or 0),
+                        last_probe_at=float(v.get("last_probe_at", 0.0) or 0.0),
+                        last_probe_result=str(v.get("last_probe_result") or "等待首次闲置探测"),
+                        total_probes=int(v.get("total_probes", 0) or 0),
+                        total_hits=int(v.get("total_hits", 0) or 0),
+                    )
+                )
+            migrated_experts: list[TrackedExpertState] = []
+            for k, v in (raw_experts or {}).items():
+                if not isinstance(v, dict):
+                    continue
+                if not v.get("workspace_path") or not v.get("module_id") or not v.get("provider_key"):
+                    continue
+                migrated_experts.append(
+                    TrackedExpertState(
+                        expert_key=str(v.get("expert_key") or k),
+                        workspace_path=str(v["workspace_path"]),
+                        module_id=str(v["module_id"]),
+                        provider_key=str(v["provider_key"]),
+                        last_real_ask_at=float(v.get("last_real_ask_at", 0.0) or 0.0),
+                        last_activity_at=float(v.get("last_activity_at", 0.0) or 0.0),
+                        refreshes_since_real_ask=int(v.get("refreshes_since_real_ask", 0) or 0),
+                        paused_after_miss=bool(v.get("paused_after_miss", False)),
+                        last_hit_rate=float(v.get("last_hit_rate", 0.0) or 0.0),
+                        probe_in_flight_until=float(v.get("probe_in_flight_until", 0.0) or 0.0),
+                    )
+                )
+        except (TypeError, ValueError) as exc:
+            logger.debug("Skipping malformed legacy keepalive_state.json: %s", exc)
+            return
+
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            meta_count = int(conn.execute("SELECT COUNT(*) FROM keepalive_meta").fetchone()[0])
+            prov_count = int(conn.execute("SELECT COUNT(*) FROM keepalive_providers").fetchone()[0])
+            exp_count = int(conn.execute("SELECT COUNT(*) FROM keepalive_experts").fetchone()[0])
+            if meta_count > 0 or prov_count > 0 or exp_count > 0:
+                conn.execute("COMMIT;")
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO keepalive_meta (key, value) VALUES ('global_last_real_ask_at', ?)",
+                (repr(global_ts),),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO keepalive_meta (key, value) VALUES ('legacy_migrated', '1')"
+            )
+            for p in migrated_providers:
+                self._upsert_provider_conn(conn, p)
+            for e in migrated_experts:
+                self._upsert_expert_conn(conn, e)
+            conn.execute("COMMIT;")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    @contextmanager
+    def _session(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        self._init_db()
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=10000;")
+            begin_sql = "BEGIN IMMEDIATE;" if immediate else "BEGIN;"
+            for attempt in range(6):
                 try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+                    conn.execute(begin_sql)
+                    break
+                except sqlite3.OperationalError as exc:
+                    if attempt >= 5 or ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()):
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT;")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _upsert_provider_conn(conn: sqlite3.Connection, p: ProviderTTLState) -> None:
+        conn.execute(
+            """
+            INSERT INTO keepalive_providers (
+                provider_key, mode, current_interval_min, last_confirmed_hit_min,
+                failed_upper_min, consecutive_locked_misses, last_probe_at,
+                last_probe_result, total_probes, total_hits
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider_key) DO UPDATE SET
+                mode = excluded.mode,
+                current_interval_min = excluded.current_interval_min,
+                last_confirmed_hit_min = excluded.last_confirmed_hit_min,
+                failed_upper_min = excluded.failed_upper_min,
+                consecutive_locked_misses = excluded.consecutive_locked_misses,
+                last_probe_at = excluded.last_probe_at,
+                last_probe_result = excluded.last_probe_result,
+                total_probes = excluded.total_probes,
+                total_hits = excluded.total_hits
+            """,
+            (
+                p.provider_key,
+                p.mode,
+                int(p.current_interval_min),
+                p.last_confirmed_hit_min,
+                p.failed_upper_min,
+                int(p.consecutive_locked_misses),
+                float(p.last_probe_at),
+                p.last_probe_result,
+                int(p.total_probes),
+                int(p.total_hits),
+            ),
+        )
+
+    @staticmethod
+    def _insert_provider_if_missing_conn(conn: sqlite3.Connection, p: ProviderTTLState) -> None:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO keepalive_providers (
+                provider_key, mode, current_interval_min, last_confirmed_hit_min,
+                failed_upper_min, consecutive_locked_misses, last_probe_at,
+                last_probe_result, total_probes, total_hits
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                p.provider_key,
+                p.mode,
+                int(p.current_interval_min),
+                p.last_confirmed_hit_min,
+                p.failed_upper_min,
+                int(p.consecutive_locked_misses),
+                float(p.last_probe_at),
+                p.last_probe_result,
+                int(p.total_probes),
+                int(p.total_hits),
+            ),
+        )
+
+    @staticmethod
+    def _upsert_expert_conn(conn: sqlite3.Connection, e: TrackedExpertState) -> None:
+        conn.execute(
+            """
+            INSERT INTO keepalive_experts (
+                expert_key, workspace_path, module_id, provider_key,
+                last_real_ask_at, last_activity_at, refreshes_since_real_ask,
+                paused_after_miss, last_hit_rate, probe_in_flight_until
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(expert_key) DO UPDATE SET
+                workspace_path = excluded.workspace_path,
+                module_id = excluded.module_id,
+                provider_key = excluded.provider_key,
+                last_real_ask_at = excluded.last_real_ask_at,
+                last_activity_at = excluded.last_activity_at,
+                refreshes_since_real_ask = excluded.refreshes_since_real_ask,
+                paused_after_miss = excluded.paused_after_miss,
+                last_hit_rate = excluded.last_hit_rate,
+                probe_in_flight_until = excluded.probe_in_flight_until
+            """,
+            (
+                e.expert_key,
+                e.workspace_path,
+                e.module_id,
+                e.provider_key,
+                float(e.last_real_ask_at),
+                float(e.last_activity_at),
+                int(e.refreshes_since_real_ask),
+                1 if e.paused_after_miss else 0,
+                float(e.last_hit_rate),
+                float(e.probe_in_flight_until),
+            ),
+        )
+
+    def _load_state_from_conn_locked(self, conn: sqlite3.Connection) -> None:
+        """Load complete state from SQLite into in-memory mirror; raises on DB error without wiping state."""
+        meta_row = conn.execute(
+            "SELECT value FROM keepalive_meta WHERE key = 'global_last_real_ask_at'"
+        ).fetchone()
+        new_global = float(meta_row["value"]) if meta_row is not None and meta_row["value"] else 0.0
+
+        prov_rows = conn.execute(
+            """
+            SELECT provider_key, mode, current_interval_min, last_confirmed_hit_min,
+                   failed_upper_min, consecutive_locked_misses, last_probe_at,
+                   last_probe_result, total_probes, total_hits
+            FROM keepalive_providers
+            """
+        ).fetchall()
+        new_providers: dict[str, ProviderTTLState] = {}
+        for r in prov_rows:
+            p = ProviderTTLState(
+                provider_key=str(r["provider_key"]),
+                mode=str(r["mode"] or "probing_up"),
+                current_interval_min=int(r["current_interval_min"]),
+                last_confirmed_hit_min=(
+                    int(r["last_confirmed_hit_min"]) if r["last_confirmed_hit_min"] is not None else None
+                ),
+                failed_upper_min=(int(r["failed_upper_min"]) if r["failed_upper_min"] is not None else None),
+                consecutive_locked_misses=int(r["consecutive_locked_misses"] or 0),
+                last_probe_at=float(r["last_probe_at"] or 0.0),
+                last_probe_result=str(r["last_probe_result"] or "等待首次闲置探测"),
+                total_probes=int(r["total_probes"] or 0),
+                total_hits=int(r["total_hits"] or 0),
+            )
+            new_providers[p.provider_key] = p
+
+        exp_rows = conn.execute(
+            """
+            SELECT expert_key, workspace_path, module_id, provider_key,
+                   last_real_ask_at, last_activity_at, refreshes_since_real_ask,
+                   paused_after_miss, last_hit_rate, probe_in_flight_until
+            FROM keepalive_experts
+            """
+        ).fetchall()
+        new_experts: dict[str, TrackedExpertState] = {}
+        for r in exp_rows:
+            e = TrackedExpertState(
+                expert_key=str(r["expert_key"]),
+                workspace_path=str(r["workspace_path"]),
+                module_id=str(r["module_id"]),
+                provider_key=str(r["provider_key"]),
+                last_real_ask_at=float(r["last_real_ask_at"] or 0.0),
+                last_activity_at=float(r["last_activity_at"] or 0.0),
+                refreshes_since_real_ask=int(r["refreshes_since_real_ask"] or 0),
+                paused_after_miss=bool(r["paused_after_miss"]),
+                last_hit_rate=float(r["last_hit_rate"] or 0.0),
+                probe_in_flight_until=float(r["probe_in_flight_until"] or 0.0),
+            )
+            new_experts[e.expert_key] = e
+
+        self.global_last_real_ask_at = new_global
+        self.providers = new_providers
+        self.experts = new_experts
+
+    def _load_state_locked(self) -> None:
+        with self._session(immediate=False) as conn:
+            self._load_state_from_conn_locked(conn)
 
     def _ensure_provider_locked(self, provider_key: str, cfg: CodeScopeConfig) -> ProviderTTLState:
         p = self.providers.get(provider_key)
@@ -172,53 +505,74 @@ class KeepAliveManager:
         ws_str = str(Path(workspace_path).expanduser().resolve())
         pkey = make_provider_key_for_config(cfg)
         ekey = make_expert_key(ws_str, module_id)
+        default_provider = ProviderTTLState(
+            provider_key=pkey,
+            mode="probing_up",
+            current_interval_min=cfg.keepalive.initial_minutes,
+        )
+        expert = TrackedExpertState(
+            expert_key=ekey,
+            workspace_path=ws_str,
+            module_id=module_id,
+            provider_key=pkey,
+            last_real_ask_at=now,
+            last_activity_at=now,
+            refreshes_since_real_ask=0,
+            paused_after_miss=False,
+            last_hit_rate=float(hit_rate),
+            probe_in_flight_until=0.0,
+        )
         with self._lock:
-            self._load_state()
-            self.global_last_real_ask_at = now
-            self._ensure_provider_locked(pkey, cfg)
-            self.experts[ekey] = TrackedExpertState(
-                expert_key=ekey,
-                workspace_path=ws_str,
-                module_id=module_id,
-                provider_key=pkey,
-                last_real_ask_at=now,
-                last_activity_at=now,
-                refreshes_since_real_ask=0,
-                paused_after_miss=False,
-                last_hit_rate=float(hit_rate),
-            )
-            self._save_state_locked()
+            with self._session(immediate=True) as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO keepalive_meta (key, value) VALUES ('global_last_real_ask_at', ?)",
+                    (repr(float(now)),),
+                )
+                self._insert_provider_if_missing_conn(conn, default_provider)
+                self._upsert_expert_conn(conn, expert)
+                self._load_state_from_conn_locked(conn)
 
     def reset_provider(self, provider_key: str | None = None, cfg: CodeScopeConfig | None = None) -> None:
         """Reset learned TTL state for a specific provider or all providers."""
         with self._lock:
-            self._load_state()
-            if provider_key:
-                self.providers.pop(provider_key, None)
-                for exp in self.experts.values():
-                    if exp.provider_key == provider_key:
-                        exp.paused_after_miss = False
-                        exp.refreshes_since_real_ask = 0
-                if cfg is not None:
-                    self._ensure_provider_locked(provider_key, cfg)
-            else:
-                self.providers.clear()
-                for exp in self.experts.values():
-                    exp.paused_after_miss = False
-                    exp.refreshes_since_real_ask = 0
-            self._save_state_locked()
+            with self._session(immediate=True) as conn:
+                if provider_key:
+                    conn.execute("DELETE FROM keepalive_providers WHERE provider_key = ?", (provider_key,))
+                    conn.execute(
+                        """
+                        UPDATE keepalive_experts
+                        SET paused_after_miss = 0, refreshes_since_real_ask = 0, probe_in_flight_until = 0.0
+                        WHERE provider_key = ?
+                        """,
+                        (provider_key,),
+                    )
+                    if cfg is not None:
+                        self._upsert_provider_conn(
+                            conn,
+                            ProviderTTLState(
+                                provider_key=provider_key,
+                                mode="probing_up",
+                                current_interval_min=cfg.keepalive.initial_minutes,
+                            ),
+                        )
+                else:
+                    conn.execute("DELETE FROM keepalive_providers")
+                    conn.execute(
+                        "UPDATE keepalive_experts SET paused_after_miss = 0, refreshes_since_real_ask = 0, probe_in_flight_until = 0.0"
+                    )
+                self._load_state_from_conn_locked(conn)
 
     def remove_workspace(self, workspace_path: str | Path) -> int:
-        """Remove all tracked experts belonging to `workspace_path` from keepalive_state.json."""
+        """Remove all tracked experts belonging to `workspace_path` from keepalive.db."""
         target = _norm_ws(workspace_path)
         with self._lock:
-            self._load_state()
-            to_remove = [k for k, exp in self.experts.items() if _norm_ws(exp.workspace_path) == target]
-            for k in to_remove:
-                self.experts.pop(k, None)
-            if to_remove:
-                self._save_state_locked()
-            return len(to_remove)
+            with self._session(immediate=True) as conn:
+                rows = conn.execute("SELECT expert_key, workspace_path FROM keepalive_experts").fetchall()
+                to_remove = [str(r["expert_key"]) for r in rows if _norm_ws(str(r["workspace_path"])) == target]
+                for k in to_remove:
+                    conn.execute("DELETE FROM keepalive_experts WHERE expert_key = ?", (k,))
+                self._load_state_from_conn_locked(conn)
+                return len(to_remove)
 
     def _is_global_sleeping_locked(self, now: float, cfg: CodeScopeConfig) -> bool:
         if self.global_last_real_ask_at <= 0:
@@ -246,8 +600,13 @@ class KeepAliveManager:
             return "expert_idle_sleep"
         return None
 
-    def select_next_probe_locked(self, now: float, cfg: CodeScopeConfig) -> TrackedExpertState | None:
-        """Select at most one due expert to probe next under the adaptive TTL rules."""
+    def _select_next_probe_with_conn_locked(
+        self,
+        conn: sqlite3.Connection,
+        now: float,
+        cfg: CodeScopeConfig,
+    ) -> TrackedExpertState | None:
+        self._load_state_from_conn_locked(conn)
         if not cfg.keepalive.enabled or not is_backend_configured(cfg):
             return None
         if self._is_global_sleeping_locked(now, cfg):
@@ -273,22 +632,69 @@ class KeepAliveManager:
         if provider.mode == "probing_down":
             # Only probe the single most recently active/modified expert
             newest = max(active, key=lambda e: (e.last_real_ask_at, e.last_activity_at))
+            if newest.probe_in_flight_until > now:
+                return None
             idle_sec = now - newest.last_activity_at
             if idle_sec < threshold_sec:
                 return None
-            # If even the newest expert already passed a known failed upper bound (e.g. PC sleep), skip wasted probe
-            if provider.failed_upper_min is not None and idle_sec >= provider.failed_upper_min * 60.0:
+            # If even the newest expert already passed a known failed upper bound or PC sleep gap, skip wasted probe
+            if _is_stale_idle(idle_sec, threshold_sec, provider):
                 newest.paused_after_miss = True
-                self._save_state_locked()
+                conn.execute(
+                    "UPDATE keepalive_experts SET paused_after_miss = 1 WHERE expert_key = ?",
+                    (newest.expert_key,),
+                )
                 return None
             return newest
 
         # For `probing_up` and `locked`: pick one due expert (closest to threshold first to measure TTL accurately)
-        due = [e for e in active if (now - e.last_activity_at) >= threshold_sec]
+        due = [
+            e
+            for e in active
+            if e.probe_in_flight_until <= now and (now - e.last_activity_at) >= threshold_sec
+        ]
         if not due:
             return None
         due.sort(key=lambda e: (now - e.last_activity_at))
-        return due[0]
+        for candidate in due:
+            idle_sec = now - candidate.last_activity_at
+            if _is_stale_idle(idle_sec, threshold_sec, provider):
+                candidate.paused_after_miss = True
+                conn.execute(
+                    "UPDATE keepalive_experts SET paused_after_miss = 1 WHERE expert_key = ?",
+                    (candidate.expert_key,),
+                )
+                continue
+            return candidate
+        return None
+
+    def select_next_probe_locked(self, now: float, cfg: CodeScopeConfig) -> TrackedExpertState | None:
+        """Select at most one due expert to probe next under the adaptive TTL rules."""
+        with self._session(immediate=True) as conn:
+            return self._select_next_probe_with_conn_locked(conn, now, cfg)
+
+    def _clear_probe_lease_locked(
+        self,
+        expert_key: str,
+        *,
+        expected_lease_until: float | None = None,
+    ) -> None:
+        with self._session(immediate=True) as conn:
+            if expected_lease_until is not None:
+                conn.execute(
+                    """
+                    UPDATE keepalive_experts
+                    SET probe_in_flight_until = 0.0
+                    WHERE expert_key = ? AND probe_in_flight_until = ?
+                    """,
+                    (expert_key, float(expected_lease_until)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE keepalive_experts SET probe_in_flight_until = 0.0 WHERE expert_key = ?",
+                    (expert_key,),
+                )
+            self._load_state_from_conn_locked(conn)
 
     def apply_probe_outcome_locked(
         self,
@@ -301,139 +707,149 @@ class KeepAliveManager:
         error_message: str = "",
     ) -> dict[str, Any]:
         """Update provider TTL state machine & expert pause flags after a probe finishes."""
-        exp = self.experts.get(expert_key)
-        if exp is None:
-            return {"updated": False}
-        provider = self._ensure_provider_locked(exp.provider_key, cfg)
-        provider.last_probe_at = now
-        provider.total_probes += 1
+        with self._session(immediate=True) as conn:
+            self._load_state_from_conn_locked(conn)
+            exp = self.experts.get(expert_key)
+            if exp is None:
+                return {"updated": False}
+            provider = self._ensure_provider_locked(exp.provider_key, cfg)
+            provider.last_probe_at = now
+            provider.total_probes += 1
+            exp.probe_in_flight_until = 0.0
+            modified_experts: dict[str, TrackedExpertState] = {exp.expert_key: exp}
 
-        if not ok:
+            if not ok:
+                exp.last_activity_at = now
+                exp.refreshes_since_real_ask += 1
+                provider.last_probe_result = f"探测请求失败: {error_message[:100]}"
+                self._upsert_provider_conn(conn, provider)
+                self._upsert_expert_conn(conn, exp)
+                self._load_state_from_conn_locked(conn)
+                return {"updated": True, "ok": False, "mode": provider.mode}
+
+            hit = cache_hit_rate >= cfg.keepalive.hit_threshold
+            hit_pct = cache_hit_rate * 100.0
+            old_min = provider.current_interval_min
             exp.last_activity_at = now
             exp.refreshes_since_real_ask += 1
-            provider.last_probe_result = f"探测请求失败: {error_message[:100]}"
-            self._save_state_locked()
-            return {"updated": True, "ok": False, "mode": provider.mode}
-
-        hit = cache_hit_rate >= cfg.keepalive.hit_threshold
-        hit_pct = cache_hit_rate * 100.0
-        old_min = provider.current_interval_min
-        exp.last_activity_at = now
-        exp.refreshes_since_real_ask += 1
-        exp.last_hit_rate = cache_hit_rate
-        if hit:
-            provider.total_hits += 1
-
-        if provider.mode == "probing_up":
+            exp.last_hit_rate = cache_hit_rate
             if hit:
-                provider.last_confirmed_hit_min = old_min
-                next_up = old_min + cfg.keepalive.step_up_minutes
-                if next_up <= cfg.keepalive.max_minutes:
-                    provider.current_interval_min = next_up
-                    provider.last_probe_result = f"{old_min}m 命中 ({hit_pct:.1f}%) → 下次上探 {next_up}m"
+                provider.total_hits += 1
+
+            if provider.mode == "probing_up":
+                if hit:
+                    provider.last_confirmed_hit_min = old_min
+                    next_up = old_min + cfg.keepalive.step_up_minutes
+                    if next_up <= cfg.keepalive.max_minutes:
+                        provider.current_interval_min = next_up
+                        provider.last_probe_result = f"{old_min}m 命中 ({hit_pct:.1f}%) → 下次上探 {next_up}m"
+                    else:
+                        provider.mode = "locked"
+                        provider.last_probe_result = f"{old_min}m 命中 ({hit_pct:.1f}%) → 已达上限，锁定 {old_min}m"
                 else:
-                    provider.mode = "locked"
-                    provider.last_probe_result = f"{old_min}m 命中 ({hit_pct:.1f}%) → 已达上限，锁定 {old_min}m"
-            else:
-                provider.failed_upper_min = old_min
-                if provider.last_confirmed_hit_min is not None:
-                    provider.mode = "locked"
-                    provider.current_interval_min = provider.last_confirmed_hit_min
-                    provider.last_probe_result = (
-                        f"{old_min}m 失效 ({hit_pct:.1f}%) → 锁定上次命中周期 {provider.current_interval_min}m"
-                    )
-                else:
-                    # Initial interval (e.g. 30m) missed: pause all other older experts immediately!
-                    next_down = old_min - cfg.keepalive.step_down_minutes
-                    running_ws = self._load_running_workspaces()
-                    newest_other = None
-                    other_active = [
-                        e
-                        for e in self.experts.values()
-                        if e.provider_key == exp.provider_key
-                        and e.expert_key != exp.expert_key
-                        and _norm_ws(e.workspace_path) in running_ws
-                    ]
-                    if other_active:
-                        newest_other = max(other_active, key=lambda e: e.last_real_ask_at)
-                    for other in self.experts.values():
-                        if other.provider_key != exp.provider_key:
-                            continue
-                        if other.expert_key == exp.expert_key:
-                            other.paused_after_miss = True
-                        elif (
-                            newest_other is not None
-                            and other.expert_key == newest_other.expert_key
-                            and (now - other.last_activity_at) < max(1, next_down) * 60.0
-                        ):
-                            # Keep only the single newest still-fresh expert eligible for the 25m down-probe
-                            other.paused_after_miss = False
+                    provider.failed_upper_min = old_min
+                    if provider.last_confirmed_hit_min is not None:
+                        provider.mode = "locked"
+                        provider.current_interval_min = provider.last_confirmed_hit_min
+                        provider.last_probe_result = (
+                            f"{old_min}m 失效 ({hit_pct:.1f}%) → 锁定上次命中周期 {provider.current_interval_min}m"
+                        )
+                    else:
+                        # Initial interval (e.g. 30m) missed: pause all other older experts immediately!
+                        next_down = old_min - cfg.keepalive.step_down_minutes
+                        running_ws = self._load_running_workspaces()
+                        newest_other = None
+                        other_active = [
+                            e
+                            for e in self.experts.values()
+                            if e.provider_key == exp.provider_key
+                            and e.expert_key != exp.expert_key
+                            and _norm_ws(e.workspace_path) in running_ws
+                        ]
+                        if other_active:
+                            newest_other = max(other_active, key=lambda e: e.last_real_ask_at)
+                        for other in self.experts.values():
+                            if other.provider_key != exp.provider_key:
+                                continue
+                            if other.expert_key == exp.expert_key:
+                                other.paused_after_miss = True
+                            elif (
+                                newest_other is not None
+                                and other.expert_key == newest_other.expert_key
+                                and (now - other.last_activity_at) < max(1, next_down) * 60.0
+                            ):
+                                # Keep only the single newest still-fresh expert eligible for the 25m down-probe
+                                other.paused_after_miss = False
+                            else:
+                                other.paused_after_miss = True
+                            modified_experts[other.expert_key] = other
+
+                        if next_down < cfg.keepalive.min_minutes:
+                            provider.mode = "disabled_low_ttl"
+                            provider.last_probe_result = (
+                                f"{old_min}m 失效 ({hit_pct:.1f}%) 且低于下限 {cfg.keepalive.min_minutes}m → 自动停用保活"
+                            )
                         else:
-                            other.paused_after_miss = True
+                            provider.mode = "probing_down"
+                            provider.current_interval_min = next_down
+                            provider.last_probe_result = (
+                                f"{old_min}m 失效 ({hit_pct:.1f}%) → 暂停其余闲置专家，等待最新专家 {next_down}m 单点探测"
+                            )
 
-                    if next_down < cfg.keepalive.min_minutes:
-                        provider.mode = "disabled_low_ttl"
-                        provider.last_probe_result = (
-                            f"{old_min}m 失效 ({hit_pct:.1f}%) 且低于下限 {cfg.keepalive.min_minutes}m → 自动停用保活"
-                        )
-                    else:
-                        provider.mode = "probing_down"
-                        provider.current_interval_min = next_down
-                        provider.last_probe_result = (
-                            f"{old_min}m 失效 ({hit_pct:.1f}%) → 暂停其余闲置专家，等待最新专家 {next_down}m 单点探测"
-                        )
-
-        elif provider.mode == "probing_down":
-            if hit:
-                provider.last_confirmed_hit_min = old_min
-                provider.mode = "locked"
-                provider.consecutive_locked_misses = 0
-                provider.last_probe_result = f"{old_min}m 单点命中 ({hit_pct:.1f}%) → 锁定保活周期 {old_min}m"
-            else:
-                provider.failed_upper_min = min(provider.failed_upper_min or old_min, old_min)
-                exp.paused_after_miss = True
-                next_down = old_min - cfg.keepalive.step_down_minutes
-                if next_down < cfg.keepalive.min_minutes:
-                    provider.mode = "disabled_low_ttl"
-                    provider.last_probe_result = (
-                        f"{old_min}m 仍失效 ({hit_pct:.1f}%) → 低于下限 {cfg.keepalive.min_minutes}m，自动停用保活"
-                    )
+            elif provider.mode == "probing_down":
+                if hit:
+                    provider.last_confirmed_hit_min = old_min
+                    provider.mode = "locked"
+                    provider.consecutive_locked_misses = 0
+                    provider.last_probe_result = f"{old_min}m 单点命中 ({hit_pct:.1f}%) → 锁定保活周期 {old_min}m"
                 else:
-                    provider.current_interval_min = next_down
-                    provider.last_probe_result = (
-                        f"{old_min}m 仍失效 ({hit_pct:.1f}%) → 降至 {next_down}m，等待最新活跃专家探测"
-                    )
-
-        elif provider.mode == "locked":
-            if hit:
-                provider.consecutive_locked_misses = 0
-                provider.last_probe_result = f"保活命中 ({hit_pct:.1f}%) · 周期 {old_min}m"
-            else:
-                provider.consecutive_locked_misses += 1
-                exp.paused_after_miss = True
-                if provider.consecutive_locked_misses >= 2:
+                    provider.failed_upper_min = min(provider.failed_upper_min or old_min, old_min)
+                    exp.paused_after_miss = True
                     next_down = old_min - cfg.keepalive.step_down_minutes
                     if next_down < cfg.keepalive.min_minutes:
                         provider.mode = "disabled_low_ttl"
-                        provider.last_probe_result = f"锁定周期 {old_min}m 连续失效 → 自动停用保活"
+                        provider.last_probe_result = (
+                            f"{old_min}m 仍失效 ({hit_pct:.1f}%) → 低于下限 {cfg.keepalive.min_minutes}m，自动停用保活"
+                        )
                     else:
-                        provider.mode = "probing_down"
-                        provider.failed_upper_min = old_min
                         provider.current_interval_min = next_down
-                        provider.last_probe_result = f"锁定周期 {old_min}m 连续失效 → 退回 {next_down}m 重新探测"
-                else:
-                    provider.last_probe_result = f"保活未命中 ({hit_pct:.1f}%) · 观察中 (1/2)"
+                        provider.last_probe_result = (
+                            f"{old_min}m 仍失效 ({hit_pct:.1f}%) → 降至 {next_down}m，等待最新活跃专家探测"
+                        )
 
-        self._save_state_locked()
-        return {
-            "updated": True,
-            "ok": True,
-            "hit": hit,
-            "cache_hit_rate": cache_hit_rate,
-            "mode": provider.mode,
-            "current_interval_min": provider.current_interval_min,
-            "result": provider.last_probe_result,
-        }
+            elif provider.mode == "locked":
+                if hit:
+                    provider.consecutive_locked_misses = 0
+                    provider.last_probe_result = f"保活命中 ({hit_pct:.1f}%) · 周期 {old_min}m"
+                else:
+                    provider.consecutive_locked_misses += 1
+                    exp.paused_after_miss = True
+                    if provider.consecutive_locked_misses >= 2:
+                        next_down = old_min - cfg.keepalive.step_down_minutes
+                        if next_down < cfg.keepalive.min_minutes:
+                            provider.mode = "disabled_low_ttl"
+                            provider.last_probe_result = f"锁定周期 {old_min}m 连续失效 → 自动停用保活"
+                        else:
+                            provider.mode = "probing_down"
+                            provider.failed_upper_min = old_min
+                            provider.current_interval_min = next_down
+                            provider.last_probe_result = f"锁定周期 {old_min}m 连续失效 → 退回 {next_down}m 重新探测"
+                    else:
+                        provider.last_probe_result = f"保活未命中 ({hit_pct:.1f}%) · 观察中 (1/2)"
+
+            self._upsert_provider_conn(conn, provider)
+            for mod_exp in modified_experts.values():
+                self._upsert_expert_conn(conn, mod_exp)
+            self._load_state_from_conn_locked(conn)
+            return {
+                "updated": True,
+                "ok": True,
+                "hit": hit,
+                "cache_hit_rate": cache_hit_rate,
+                "mode": provider.mode,
+                "current_interval_min": provider.current_interval_min,
+                "result": provider.last_probe_result,
+            }
 
     async def _default_probe(
         self,
@@ -445,13 +861,22 @@ class KeepAliveManager:
         ws_dir = Path(workspace_path).expanduser().resolve()
         if not ws_dir.is_dir():
             return ExpertAnswer(module_id=module_id, ok=False, text="", error_message=f"Workspace missing: {ws_dir}")
+        if WorkspaceStateStore.is_stopped_if_tracked(self.data_dir, ws_dir):
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message="Workspace stopped; probe aborted.",
+            )
+        plan = load_shard_plan(ws_dir, data_dir=self.data_dir)
+        if plan is None:
+            return ExpertAnswer(module_id=module_id, ok=False, text="", error_message="Workspace shards missing")
         ws_cfg = load_config(data_dir=self.data_dir, workspace_path=ws_dir, apply_env=True)
-        plan, scan, _ = ensure_shard_plan(
+        existing_snap = load_baseline_snapshot(ws_dir, data_dir=self.data_dir)
+        scan = scan_workspace(
             ws_dir,
-            ws_cfg.sharding,
-            data_dir=self.data_dir,
-            refresh=False,
             ignore_globs=ws_cfg.scanner.ignore_globs,
+            known_files=snapshot_known_files(existing_snap),
         )
         plan, snapshot, _, _ = prepare_workspace_context(
             ws_dir,
@@ -462,6 +887,13 @@ class KeepAliveManager:
             module_ids=[module_id],
             allow_auto_rebase=False,
         )
+        if WorkspaceStateStore.is_stopped_if_tracked(self.data_dir, ws_dir):
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message="Workspace stopped; probe aborted.",
+            )
         dirty = None if snapshot is not None else get_git_dirty_files(ws_dir)
         return await probe_module_cache_async(
             plan=plan,
@@ -475,37 +907,66 @@ class KeepAliveManager:
         )
 
     async def run_tick_async(self, *, cfg: CodeScopeConfig | None = None) -> dict[str, Any]:
-        """Evaluate scheduler once; if a probe is due, execute it and advance the state machine."""
+        """Evaluate scheduler once; atomically lease and probe at most one due expert."""
         active_cfg = cfg or load_config(data_dir=self.data_dir, apply_env=True)
         now = self._now()
+        due: TrackedExpertState | None = None
+        claimed_lease_until: float | None = None
         with self._lock:
-            self._load_state()
-            due = self.select_next_probe_locked(now, active_cfg)
+            with self._session(immediate=True) as conn:
+                candidate = self._select_next_probe_with_conn_locked(conn, now, active_cfg)
+                if candidate is not None:
+                    lease_until = now + _DEFAULT_PROBE_LEASE_SECONDS
+                    cur = conn.execute(
+                        """
+                        UPDATE keepalive_experts
+                        SET probe_in_flight_until = ?
+                        WHERE expert_key = ? AND probe_in_flight_until <= ?
+                        """,
+                        (lease_until, candidate.expert_key, now),
+                    )
+                    if cur.rowcount == 1:
+                        candidate.probe_in_flight_until = lease_until
+                        claimed_lease_until = lease_until
+                        due = candidate
+                    self._load_state_from_conn_locked(conn)
         if due is None:
             return {"probed": False}
 
-        telemetry = TelemetryStore(data_dir=self.data_dir)
+        outcome_applied = False
         try:
-            ans = await self._probe_fn(due.workspace_path, due.module_id, active_cfg, telemetry)
-        except Exception as exc:
-            ans = ExpertAnswer(module_id=due.module_id, ok=False, text="", error_message=str(exc))
+            telemetry = TelemetryStore(data_dir=self.data_dir)
+            try:
+                ans = await self._probe_fn(due.workspace_path, due.module_id, active_cfg, telemetry)
+            except Exception as exc:
+                ans = ExpertAnswer(module_id=due.module_id, ok=False, text="", error_message=str(exc))
 
-        with self._lock:
-            self._load_state()
-            outcome = self.apply_probe_outcome_locked(
-                due.expert_key,
-                ok=ans.ok,
-                cache_hit_rate=ans.cache_hit_rate,
-                now=self._now(),
-                cfg=active_cfg,
-                error_message=ans.error_message,
-            )
-        return {
-            "probed": True,
-            "workspace_path": due.workspace_path,
-            "module_id": due.module_id,
-            **outcome,
-        }
+            with self._lock:
+                outcome = self.apply_probe_outcome_locked(
+                    due.expert_key,
+                    ok=ans.ok,
+                    cache_hit_rate=ans.cache_hit_rate,
+                    now=self._now(),
+                    cfg=active_cfg,
+                    error_message=ans.error_message,
+                )
+                outcome_applied = True
+            return {
+                "probed": True,
+                "workspace_path": due.workspace_path,
+                "module_id": due.module_id,
+                **outcome,
+            }
+        finally:
+            if not outcome_applied:
+                try:
+                    with self._lock:
+                        self._clear_probe_lease_locked(
+                            due.expert_key,
+                            expected_lease_until=claimed_lease_until,
+                        )
+                except Exception as exc:
+                    logger.debug("Failed to clear keepalive probe lease for %s: %s", due.expert_key, exc)
 
     def get_snapshot(self, cfg: CodeScopeConfig | None = None) -> dict[str, Any]:
         """Return dashboard-friendly snapshot of adaptive TTL states & tracked experts."""
@@ -513,7 +974,7 @@ class KeepAliveManager:
         now = self._now()
         pkey = make_provider_key_for_config(active_cfg)
         with self._lock:
-            self._load_state()
+            self._load_state_locked()
             provider = self.providers.get(pkey) or ProviderTTLState(
                 provider_key=pkey,
                 mode="probing_up",

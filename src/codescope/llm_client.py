@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,22 @@ from codescope.scanner import ScanResult
 from codescope.sharder import ShardPlan, ShardSpec, resolve_shard_files
 from codescope.snapshot import BaselineSnapshot
 from codescope.telemetry import RequestTelemetry, TelemetryStore, compute_cost_metrics
+from codescope.workspace_state import WorkspaceStateStore
+
+
+def _safe_record_telemetry(telemetry: TelemetryStore | None, entry: RequestTelemetry) -> None:
+    """Persist telemetry best-effort so transient SQLite errors never discard an LLM answer."""
+    if telemetry is None:
+        return
+    try:
+        telemetry.record(entry)
+    except Exception as exc:
+        logger.warning(
+            "Failed to record telemetry for module=%s kind=%s: %s",
+            entry.module_id,
+            entry.kind,
+            exc,
+        )
 
 
 def is_backend_configured(config: CodeScopeConfig) -> bool:
@@ -128,26 +145,47 @@ def is_not_in_module_response(raw_text: str) -> bool:
 
 
 def extract_usage(payload: dict[str, Any]) -> tuple[int, int, int]:
-    """Extract (prompt_tokens, cached_tokens, completion_tokens) across OpenAI/DeepSeek/Gemini gateways."""
+    """Extract (prompt_tokens, cached_tokens, completion_tokens) across OpenAI/DeepSeek/Gemini/Anthropic gateways."""
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return 0, 0, 0
 
-    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    has_prompt_tokens = usage.get("prompt_tokens") is not None
+    raw_prompt = max(0, int(usage.get("prompt_tokens") if has_prompt_tokens else (usage.get("input_tokens") or 0)))
+    completion_tokens = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+    total_field = max(0, int(usage.get("total_tokens") or 0))
 
     cached_tokens = 0
+    uses_separate_cache_fields = False
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict) and details.get("cached_tokens") is not None:
-        cached_tokens = int(details.get("cached_tokens") or 0)
+        cached_tokens = max(0, int(details.get("cached_tokens") or 0))
     elif usage.get("prompt_cache_hit_tokens") is not None:
-        cached_tokens = int(usage.get("prompt_cache_hit_tokens") or 0)
+        cached_tokens = max(0, int(usage.get("prompt_cache_hit_tokens") or 0))
     elif usage.get("cached_tokens") is not None:
-        cached_tokens = int(usage.get("cached_tokens") or 0)
+        cached_tokens = max(0, int(usage.get("cached_tokens") or 0))
     elif usage.get("cache_read_input_tokens") is not None:
-        cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+        cached_tokens = max(0, int(usage.get("cache_read_input_tokens") or 0))
+        uses_separate_cache_fields = True
+    elif usage.get("cache_read_tokens") is not None:
+        cached_tokens = max(0, int(usage.get("cache_read_tokens") or 0))
+        uses_separate_cache_fields = True
 
-    cached_tokens = max(0, min(cached_tokens, prompt_tokens)) if prompt_tokens > 0 else max(0, cached_tokens)
+    cache_creation = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+    is_anthropic_input = (not has_prompt_tokens) and ("input_tokens" in usage)
+
+    prompt_tokens = raw_prompt
+    if uses_separate_cache_fields or (is_anthropic_input and cache_creation > 0):
+        if is_anthropic_input:
+            prompt_tokens = raw_prompt + cached_tokens + cache_creation
+        elif cached_tokens > raw_prompt:
+            prompt_tokens = raw_prompt + cached_tokens + cache_creation
+        elif total_field > 0 and abs(total_field - (raw_prompt + cached_tokens + cache_creation + completion_tokens)) <= 5:
+            prompt_tokens = raw_prompt + cached_tokens + cache_creation
+    elif cached_tokens > raw_prompt and is_anthropic_input:
+        prompt_tokens = raw_prompt + cached_tokens
+
+    cached_tokens = max(0, min(cached_tokens, prompt_tokens)) if prompt_tokens > 0 else 0
     return prompt_tokens, cached_tokens, completion_tokens
 
 
@@ -366,7 +404,12 @@ async def _post_completion(
     raise last_exc
 
 
-def _execute_rg_tool_call(workspace_root: Path, arguments_raw: Any) -> tuple[str, float]:
+def _execute_rg_tool_call(
+    workspace_root: Path,
+    arguments_raw: Any,
+    *,
+    ignore_globs: Sequence[str] | None = None,
+) -> tuple[str, float]:
     t0 = time.perf_counter()
     try:
         args = json.loads(arguments_raw) if isinstance(arguments_raw, str) else (arguments_raw or {})
@@ -385,6 +428,7 @@ def _execute_rg_tool_call(workspace_root: Path, arguments_raw: Any) -> tuple[str
             path_glob=str(path_glob) if path_glob else None,
             case_sensitive=case_sensitive,
             max_results=max_results,
+            ignore_globs=ignore_globs,
         )
         formatted = f"[engine={res.engine}]\n{res.format_lines()}"
         if len(formatted) > _MAX_RG_TOOL_OUTPUT_CHARS:
@@ -428,7 +472,8 @@ async def _ask_module_via_agy_cli(
     except Exception as exc:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
         err_str = str(exc) or exc.__class__.__name__
-        telemetry.record(
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -442,7 +487,7 @@ async def _ask_module_via_agy_cli(
                 shared_base_tokens=assembled.shared_base_tokens,
                 hot_tokens=assembled.hot_tokens,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -456,7 +501,14 @@ async def _ask_module_via_agy_cli(
     total_ms = (time.perf_counter() - wall_start) * 1000.0
     if not res.ok:
         err_str = res.error_message or "agy_cli execution failed"
-        telemetry.record(
+        err_hit_rate, err_cost, err_saved = compute_cost_metrics(
+            res.prompt_tokens,
+            res.cached_tokens,
+            res.completion_tokens,
+            config.pricing,
+        )
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -473,8 +525,11 @@ async def _ask_module_via_agy_cli(
                 prompt_tokens=res.prompt_tokens,
                 cached_tokens=res.cached_tokens,
                 completion_tokens=res.completion_tokens,
+                cache_hit_rate=err_hit_rate,
+                estimated_cost=err_cost,
+                saved_cost=err_saved,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -484,6 +539,12 @@ async def _ask_module_via_agy_cli(
             assemble_ms=assembled.assemble_ms,
             llm_ms=res.llm_ms,
             total_ms=total_ms,
+            prompt_tokens=res.prompt_tokens,
+            cached_tokens=res.cached_tokens,
+            completion_tokens=res.completion_tokens,
+            cache_hit_rate=err_hit_rate,
+            estimated_cost=err_cost,
+            saved_cost=err_saved,
             currency=config.pricing.currency,
         )
 
@@ -493,7 +554,8 @@ async def _ask_module_via_agy_cli(
         res.completion_tokens,
         config.pricing,
     )
-    telemetry.record(
+    _safe_record_telemetry(
+        telemetry,
         RequestTelemetry(
             workspace_path=str(scan.workspace_root),
             module_id=module_id,
@@ -516,7 +578,7 @@ async def _ask_module_via_agy_cli(
             estimated_cost=est_cost,
             saved_cost=saved_cost,
             currency=config.pricing.currency,
-        )
+        ),
     )
     final_content = res.text
     irrelevant = bool(filter_irrelevant and is_not_in_module_response(final_content))
@@ -599,7 +661,8 @@ async def ask_module_async(
     if not config.api.api_key:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
         msg = _missing_key_message(dashboard_url)
-        telemetry.record(
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -613,7 +676,7 @@ async def ask_module_async(
                 shared_base_tokens=assembled.shared_base_tokens,
                 hot_tokens=assembled.hot_tokens,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -728,7 +791,12 @@ async def ask_module_async(
                     fn_name = fn.get("name", "")
                     call_id = tc.get("id") or f"call_{tool_rounds}"
                     if fn_name == "rg_search":
-                        tool_out, elapsed = _execute_rg_tool_call(scan.workspace_root, fn.get("arguments"))
+                        tool_out, elapsed = await asyncio.to_thread(
+                            _execute_rg_tool_call,
+                            scan.workspace_root,
+                            fn.get("arguments"),
+                            ignore_globs=config.scanner.ignore_globs,
+                        )
                         rg_ms += elapsed
                     else:
                         tool_out = f"Unsupported tool '{fn_name}'. Only read-only 'rg_search' is available."
@@ -770,7 +838,8 @@ async def ask_module_async(
         tool_loop_cost = max(0.0, est_cost - round1_cost) if tool_rounds > 0 else 0.0
         tool_loop_tokens = max(0, (total_prompt_tokens + total_completion_tokens) - round1_tokens) if tool_rounds > 0 else 0
 
-        telemetry.record(
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -795,7 +864,7 @@ async def ask_module_async(
                 tool_loop_cost=tool_loop_cost,
                 tool_loop_tokens=tool_loop_tokens,
                 currency=config.pricing.currency,
-            )
+            ),
         )
 
         irrelevant = bool(filter_irrelevant and is_not_in_module_response(final_content))
@@ -826,7 +895,20 @@ async def ask_module_async(
     except Exception as exc:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
         err_str = str(exc)
-        telemetry.record(
+        err_hit_rate, err_cost, err_saved = compute_cost_metrics(
+            total_prompt_tokens,
+            total_cached_tokens,
+            total_completion_tokens,
+            config.pricing,
+        )
+        err_tool_loop_cost = max(0.0, err_cost - round1_cost) if tool_rounds > 0 and round_idx > 1 else 0.0
+        err_tool_loop_tokens = (
+            max(0, (total_prompt_tokens + total_completion_tokens) - round1_tokens)
+            if tool_rounds > 0 and round_idx > 1
+            else 0
+        )
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -845,8 +927,13 @@ async def ask_module_async(
                 prompt_tokens=total_prompt_tokens,
                 cached_tokens=total_cached_tokens,
                 completion_tokens=total_completion_tokens,
+                cache_hit_rate=err_hit_rate,
+                estimated_cost=err_cost,
+                saved_cost=err_saved,
+                tool_loop_cost=err_tool_loop_cost,
+                tool_loop_tokens=err_tool_loop_tokens,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -858,6 +945,12 @@ async def ask_module_async(
             rg_ms=rg_ms,
             total_ms=total_ms,
             tool_rounds=tool_rounds,
+            prompt_tokens=total_prompt_tokens,
+            cached_tokens=total_cached_tokens,
+            completion_tokens=total_completion_tokens,
+            cache_hit_rate=err_hit_rate,
+            estimated_cost=err_cost,
+            saved_cost=err_saved,
             currency=config.pricing.currency,
         )
     finally:
@@ -994,7 +1087,8 @@ async def probe_module_cache_async(
         except Exception as exc:
             total_ms = (time.perf_counter() - wall_start) * 1000.0
             err_str = str(exc) or exc.__class__.__name__
-            telemetry.record(
+            _safe_record_telemetry(
+                telemetry,
                 RequestTelemetry(
                     workspace_path=str(scan.workspace_root),
                     module_id=module_id,
@@ -1006,7 +1100,7 @@ async def probe_module_cache_async(
                     assemble_ms=assembled.assemble_ms,
                     total_ms=total_ms,
                     currency=config.pricing.currency,
-                )
+                ),
             )
             return ExpertAnswer(
                 module_id=module_id,
@@ -1018,7 +1112,14 @@ async def probe_module_cache_async(
             )
         total_ms = (time.perf_counter() - wall_start) * 1000.0
         if not res.ok:
-            telemetry.record(
+            err_hit_rate, err_cost, err_saved = compute_cost_metrics(
+                res.prompt_tokens,
+                res.cached_tokens,
+                res.completion_tokens,
+                config.pricing,
+            )
+            _safe_record_telemetry(
+                telemetry,
                 RequestTelemetry(
                     workspace_path=str(scan.workspace_root),
                     module_id=module_id,
@@ -1030,8 +1131,14 @@ async def probe_module_cache_async(
                     assemble_ms=assembled.assemble_ms,
                     llm_ms=res.llm_ms,
                     total_ms=total_ms,
+                    prompt_tokens=res.prompt_tokens,
+                    cached_tokens=res.cached_tokens,
+                    completion_tokens=res.completion_tokens,
+                    cache_hit_rate=err_hit_rate,
+                    estimated_cost=err_cost,
+                    saved_cost=err_saved,
                     currency=config.pricing.currency,
-                )
+                ),
             )
             return ExpertAnswer(
                 module_id=module_id,
@@ -1041,6 +1148,13 @@ async def probe_module_cache_async(
                 assemble_ms=assembled.assemble_ms,
                 llm_ms=res.llm_ms,
                 total_ms=total_ms,
+                prompt_tokens=res.prompt_tokens,
+                cached_tokens=res.cached_tokens,
+                completion_tokens=res.completion_tokens,
+                cache_hit_rate=err_hit_rate,
+                estimated_cost=err_cost,
+                saved_cost=err_saved,
+                currency=config.pricing.currency,
             )
 
         hit_rate, est_cost, saved_cost = compute_cost_metrics(
@@ -1049,7 +1163,8 @@ async def probe_module_cache_async(
             res.completion_tokens,
             config.pricing,
         )
-        telemetry.record(
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -1070,7 +1185,7 @@ async def probe_module_cache_async(
                 estimated_cost=est_cost,
                 saved_cost=saved_cost,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -1091,6 +1206,18 @@ async def probe_module_cache_async(
     if not config.api.api_key:
         return ExpertAnswer(module_id=module_id, ok=False, text="", error_message="API key not configured")
 
+    resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
+    if WorkspaceStateStore.is_stopped_if_tracked(resolved_dir, scan.workspace_root):
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=False,
+            text="",
+            error_message="Workspace stopped; probe aborted.",
+            assemble_ms=assembled.assemble_ms,
+            total_ms=(time.perf_counter() - wall_start) * 1000.0,
+            currency=config.pricing.currency,
+        )
+
     url = _chat_completions_url(config.api.base_url)
     headers = {
         "Authorization": f"Bearer {config.api.api_key}",
@@ -1109,6 +1236,10 @@ async def probe_module_cache_async(
 
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=min(config.api.timeout_seconds, 60.0))
+    pt = 0
+    ct = 0
+    ot = 0
+    llm_ms = 0.0
     try:
         resp, llm_ms = await _post_completion(
             client,
@@ -1132,7 +1263,8 @@ async def probe_module_cache_async(
         total_ms = (time.perf_counter() - wall_start) * 1000.0
         hit_rate, est_cost, saved_cost = compute_cost_metrics(pt, ct, ot, config.pricing)
 
-        telemetry.record(
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -1153,7 +1285,7 @@ async def probe_module_cache_async(
                 estimated_cost=est_cost,
                 saved_cost=saved_cost,
                 currency=config.pricing.currency,
-            )
+            ),
         )
         return ExpertAnswer(
             module_id=module_id,
@@ -1172,7 +1304,9 @@ async def probe_module_cache_async(
         )
     except Exception as exc:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
-        telemetry.record(
+        err_hit_rate, err_cost, err_saved = compute_cost_metrics(pt, ct, ot, config.pricing)
+        _safe_record_telemetry(
+            telemetry,
             RequestTelemetry(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
@@ -1182,11 +1316,33 @@ async def probe_module_cache_async(
                 kind="keepalive",
                 error_message=str(exc)[:500],
                 assemble_ms=assembled.assemble_ms,
+                llm_ms=llm_ms,
                 total_ms=total_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
+                cache_hit_rate=err_hit_rate,
+                estimated_cost=err_cost,
+                saved_cost=err_saved,
                 currency=config.pricing.currency,
-            )
+            ),
         )
-        return ExpertAnswer(module_id=module_id, ok=False, text="", error_message=str(exc), total_ms=total_ms)
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=False,
+            text="",
+            error_message=str(exc),
+            assemble_ms=assembled.assemble_ms,
+            llm_ms=llm_ms,
+            total_ms=total_ms,
+            prompt_tokens=pt,
+            cached_tokens=ct,
+            completion_tokens=ot,
+            cache_hit_rate=err_hit_rate,
+            estimated_cost=err_cost,
+            saved_cost=err_saved,
+            currency=config.pricing.currency,
+        )
     finally:
         if owns_client:
             await client.aclose()
@@ -1229,60 +1385,72 @@ async def generate_module_summaries_async(
                         timeout_seconds=min(float(config.api.timeout_seconds), 45.0),
                     )
                 except Exception as exc:
-                    if telemetry is not None:
-                        telemetry.record(
-                            RequestTelemetry(
-                                workspace_path=str(scan.workspace_root),
-                                module_id=shard.module_id,
-                                model=config.api.model,
-                                question_preview=f"[Module Summary] {shard.module_id}",
-                                status="error",
-                                kind="summary",
-                                error_message=str(exc)[:200],
-                                currency=config.pricing.currency,
-                            )
-                        )
-                    return False
-                if not res.ok:
-                    if telemetry is not None:
-                        telemetry.record(
-                            RequestTelemetry(
-                                workspace_path=str(scan.workspace_root),
-                                module_id=shard.module_id,
-                                model=config.api.model,
-                                question_preview=f"[Module Summary] {shard.module_id}",
-                                status="error",
-                                kind="summary",
-                                error_message=(res.error_message or "agy summary failed")[:200],
-                                llm_ms=res.llm_ms,
-                                total_ms=res.llm_ms,
-                                currency=config.pricing.currency,
-                            )
-                        )
-                    return False
-                hit_rate, est_cost, saved_cost = compute_cost_metrics(
-                    res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
-                )
-                if telemetry is not None:
-                    telemetry.record(
+                    _safe_record_telemetry(
+                        telemetry,
                         RequestTelemetry(
                             workspace_path=str(scan.workspace_root),
                             module_id=shard.module_id,
                             model=config.api.model,
                             question_preview=f"[Module Summary] {shard.module_id}",
-                            status="ok",
+                            status="error",
                             kind="summary",
+                            error_message=str(exc)[:200],
+                            currency=config.pricing.currency,
+                        ),
+                    )
+                    return False
+                if not res.ok:
+                    err_hit_rate, err_cost, err_saved = compute_cost_metrics(
+                        res.prompt_tokens,
+                        res.cached_tokens,
+                        res.completion_tokens,
+                        config.pricing,
+                    )
+                    _safe_record_telemetry(
+                        telemetry,
+                        RequestTelemetry(
+                            workspace_path=str(scan.workspace_root),
+                            module_id=shard.module_id,
+                            model=config.api.model,
+                            question_preview=f"[Module Summary] {shard.module_id}",
+                            status="error",
+                            kind="summary",
+                            error_message=(res.error_message or "agy summary failed")[:200],
                             llm_ms=res.llm_ms,
                             total_ms=res.llm_ms,
                             prompt_tokens=res.prompt_tokens,
                             cached_tokens=res.cached_tokens,
                             completion_tokens=res.completion_tokens,
-                            cache_hit_rate=hit_rate,
-                            estimated_cost=est_cost,
-                            saved_cost=saved_cost,
+                            cache_hit_rate=err_hit_rate,
+                            estimated_cost=err_cost,
+                            saved_cost=err_saved,
                             currency=config.pricing.currency,
-                        )
+                        ),
                     )
+                    return False
+                hit_rate, est_cost, saved_cost = compute_cost_metrics(
+                    res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
+                )
+                _safe_record_telemetry(
+                    telemetry,
+                    RequestTelemetry(
+                        workspace_path=str(scan.workspace_root),
+                        module_id=shard.module_id,
+                        model=config.api.model,
+                        question_preview=f"[Module Summary] {shard.module_id}",
+                        status="ok",
+                        kind="summary",
+                        llm_ms=res.llm_ms,
+                        total_ms=res.llm_ms,
+                        prompt_tokens=res.prompt_tokens,
+                        cached_tokens=res.cached_tokens,
+                        completion_tokens=res.completion_tokens,
+                        cache_hit_rate=hit_rate,
+                        estimated_cost=est_cost,
+                        saved_cost=saved_cost,
+                        currency=config.pricing.currency,
+                    ),
+                )
                 text = " ".join((res.text or "").splitlines()).strip()
                 if text:
                     shard.summary = text[:80]
@@ -1327,45 +1495,45 @@ async def generate_module_summaries_async(
                 resp = await client.post(url, headers=headers, json=body)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if resp.status_code >= 400:
-                    if telemetry is not None:
-                        telemetry.record(
-                            RequestTelemetry(
-                                workspace_path=str(scan.workspace_root),
-                                module_id=shard.module_id,
-                                model=config.api.model,
-                                question_preview=f"[Module Summary] {shard.module_id}",
-                                status="error",
-                                kind="summary",
-                                error_message=f"HTTP {resp.status_code}: {resp.text[:200]}",
-                                llm_ms=elapsed_ms,
-                                total_ms=elapsed_ms,
-                                currency=config.pricing.currency,
-                            )
-                        )
+                    _safe_record_telemetry(
+                        telemetry,
+                        RequestTelemetry(
+                            workspace_path=str(scan.workspace_root),
+                            module_id=shard.module_id,
+                            model=config.api.model,
+                            question_preview=f"[Module Summary] {shard.module_id}",
+                            status="error",
+                            kind="summary",
+                            error_message=f"HTTP {resp.status_code}: {resp.text[:200]}",
+                            llm_ms=elapsed_ms,
+                            total_ms=elapsed_ms,
+                            currency=config.pricing.currency,
+                        ),
+                    )
                     return False
                 data = resp.json()
                 pt, ct, ot = extract_usage(data)
                 hit_rate, est_cost, saved_cost = compute_cost_metrics(pt, ct, ot, config.pricing)
-                if telemetry is not None:
-                    telemetry.record(
-                        RequestTelemetry(
-                            workspace_path=str(scan.workspace_root),
-                            module_id=shard.module_id,
-                            model=str(data.get("model") or config.api.model),
-                            question_preview=f"[Module Summary] {shard.module_id}",
-                            status="ok",
-                            kind="summary",
-                            llm_ms=elapsed_ms,
-                            total_ms=elapsed_ms,
-                            prompt_tokens=pt,
-                            cached_tokens=ct,
-                            completion_tokens=ot,
-                            cache_hit_rate=hit_rate,
-                            estimated_cost=est_cost,
-                            saved_cost=saved_cost,
-                            currency=config.pricing.currency,
-                        )
-                    )
+                _safe_record_telemetry(
+                    telemetry,
+                    RequestTelemetry(
+                        workspace_path=str(scan.workspace_root),
+                        module_id=shard.module_id,
+                        model=str(data.get("model") or config.api.model),
+                        question_preview=f"[Module Summary] {shard.module_id}",
+                        status="ok",
+                        kind="summary",
+                        llm_ms=elapsed_ms,
+                        total_ms=elapsed_ms,
+                        prompt_tokens=pt,
+                        cached_tokens=ct,
+                        completion_tokens=ot,
+                        cache_hit_rate=hit_rate,
+                        estimated_cost=est_cost,
+                        saved_cost=saved_cost,
+                        currency=config.pricing.currency,
+                    ),
+                )
                 text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
                 text = " ".join(text.splitlines()).strip()
                 if text:
@@ -1404,21 +1572,21 @@ async def ping_api_async(
         except Exception as exc:
             latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
             err_msg = str(exc) or exc.__class__.__name__
-            if telemetry is not None:
-                telemetry.record(
-                    RequestTelemetry(
-                        workspace_path="",
-                        module_id="_ping",
-                        model=config.api.model,
-                        question_preview="[API Ping · agy_cli]",
-                        status="error",
-                        kind="ping",
-                        error_message=err_msg[:300],
-                        llm_ms=latency_ms,
-                        total_ms=latency_ms,
-                        currency=config.pricing.currency,
-                    )
-                )
+            _safe_record_telemetry(
+                telemetry,
+                RequestTelemetry(
+                    workspace_path="",
+                    module_id="_ping",
+                    model=config.api.model,
+                    question_preview="[API Ping · agy_cli]",
+                    status="error",
+                    kind="ping",
+                    error_message=err_msg[:300],
+                    llm_ms=latency_ms,
+                    total_ms=latency_ms,
+                    currency=config.pricing.currency,
+                ),
+            )
             return {
                 "ok": False,
                 "status_code": 0,
@@ -1429,21 +1597,30 @@ async def ping_api_async(
             }
         latency_ms = round(res.llm_ms, 2)
         if not res.ok:
-            if telemetry is not None:
-                telemetry.record(
-                    RequestTelemetry(
-                        workspace_path="",
-                        module_id="_ping",
-                        model=config.api.model,
-                        question_preview="[API Ping · agy_cli]",
-                        status="error",
-                        kind="ping",
-                        error_message=(res.error_message or "agy ping failed")[:300],
-                        llm_ms=latency_ms,
-                        total_ms=latency_ms,
-                        currency=config.pricing.currency,
-                    )
-                )
+            err_hit_rate, err_cost, err_saved = compute_cost_metrics(
+                res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
+            )
+            _safe_record_telemetry(
+                telemetry,
+                RequestTelemetry(
+                    workspace_path="",
+                    module_id="_ping",
+                    model=config.api.model,
+                    question_preview="[API Ping · agy_cli]",
+                    status="error",
+                    kind="ping",
+                    error_message=(res.error_message or "agy ping failed")[:300],
+                    llm_ms=latency_ms,
+                    total_ms=latency_ms,
+                    prompt_tokens=res.prompt_tokens,
+                    cached_tokens=res.cached_tokens,
+                    completion_tokens=res.completion_tokens,
+                    cache_hit_rate=err_hit_rate,
+                    estimated_cost=err_cost,
+                    saved_cost=err_saved,
+                    currency=config.pricing.currency,
+                ),
+            )
             return {
                 "ok": False,
                 "status_code": 0,
@@ -1455,26 +1632,26 @@ async def ping_api_async(
         hit_rate, est_cost, saved_cost = compute_cost_metrics(
             res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
         )
-        if telemetry is not None:
-            telemetry.record(
-                RequestTelemetry(
-                    workspace_path="",
-                    module_id="_ping",
-                    model=config.api.model,
-                    question_preview="[API Ping · agy_cli]",
-                    status="ok",
-                    kind="ping",
-                    llm_ms=latency_ms,
-                    total_ms=latency_ms,
-                    prompt_tokens=res.prompt_tokens,
-                    cached_tokens=res.cached_tokens,
-                    completion_tokens=res.completion_tokens,
-                    cache_hit_rate=hit_rate,
-                    estimated_cost=est_cost,
-                    saved_cost=saved_cost,
-                    currency=config.pricing.currency,
-                )
-            )
+        _safe_record_telemetry(
+            telemetry,
+            RequestTelemetry(
+                workspace_path="",
+                module_id="_ping",
+                model=config.api.model,
+                question_preview="[API Ping · agy_cli]",
+                status="ok",
+                kind="ping",
+                llm_ms=latency_ms,
+                total_ms=latency_ms,
+                prompt_tokens=res.prompt_tokens,
+                cached_tokens=res.cached_tokens,
+                completion_tokens=res.completion_tokens,
+                cache_hit_rate=hit_rate,
+                estimated_cost=est_cost,
+                saved_cost=saved_cost,
+                currency=config.pricing.currency,
+            ),
+        )
         return {
             "ok": True,
             "status_code": 200,
@@ -1514,21 +1691,21 @@ async def ping_api_async(
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         if resp.status_code >= 400:
             err_msg = f"HTTP {resp.status_code}: {resp.text[:300]}"
-            if telemetry is not None:
-                telemetry.record(
-                    RequestTelemetry(
-                        workspace_path="",
-                        module_id="_ping",
-                        model=config.api.model,
-                        question_preview="[API Ping]",
-                        status="error",
-                        kind="ping",
-                        error_message=err_msg,
-                        llm_ms=latency_ms,
-                        total_ms=latency_ms,
-                        currency=config.pricing.currency,
-                    )
-                )
+            _safe_record_telemetry(
+                telemetry,
+                RequestTelemetry(
+                    workspace_path="",
+                    module_id="_ping",
+                    model=config.api.model,
+                    question_preview="[API Ping]",
+                    status="error",
+                    kind="ping",
+                    error_message=err_msg,
+                    llm_ms=latency_ms,
+                    total_ms=latency_ms,
+                    currency=config.pricing.currency,
+                ),
+            )
             return {
                 "ok": False,
                 "status_code": resp.status_code,
@@ -1541,26 +1718,26 @@ async def ping_api_async(
         pt, ct, ot = extract_usage(data)
         hit_rate, est_cost, saved_cost = compute_cost_metrics(pt, ct, ot, config.pricing)
         model_used = str(data.get("model") or config.api.model)
-        if telemetry is not None:
-            telemetry.record(
-                RequestTelemetry(
-                    workspace_path="",
-                    module_id="_ping",
-                    model=model_used,
-                    question_preview="[API Ping]",
-                    status="ok",
-                    kind="ping",
-                    llm_ms=latency_ms,
-                    total_ms=latency_ms,
-                    prompt_tokens=pt,
-                    cached_tokens=ct,
-                    completion_tokens=ot,
-                    cache_hit_rate=hit_rate,
-                    estimated_cost=est_cost,
-                    saved_cost=saved_cost,
-                    currency=config.pricing.currency,
-                )
-            )
+        _safe_record_telemetry(
+            telemetry,
+            RequestTelemetry(
+                workspace_path="",
+                module_id="_ping",
+                model=model_used,
+                question_preview="[API Ping]",
+                status="ok",
+                kind="ping",
+                llm_ms=latency_ms,
+                total_ms=latency_ms,
+                prompt_tokens=pt,
+                cached_tokens=ct,
+                completion_tokens=ot,
+                cache_hit_rate=hit_rate,
+                estimated_cost=est_cost,
+                saved_cost=saved_cost,
+                currency=config.pricing.currency,
+            ),
+        )
         reply = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
         return {
             "ok": True,
@@ -1574,21 +1751,21 @@ async def ping_api_async(
         }
     except Exception as exc:
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        if telemetry is not None:
-            telemetry.record(
-                RequestTelemetry(
-                    workspace_path="",
-                    module_id="_ping",
-                    model=config.api.model,
-                    question_preview="[API Ping]",
-                    status="error",
-                    kind="ping",
-                    error_message=str(exc)[:300],
-                    llm_ms=latency_ms,
-                    total_ms=latency_ms,
-                    currency=config.pricing.currency,
-                )
-            )
+        _safe_record_telemetry(
+            telemetry,
+            RequestTelemetry(
+                workspace_path="",
+                module_id="_ping",
+                model=config.api.model,
+                question_preview="[API Ping]",
+                status="error",
+                kind="ping",
+                error_message=str(exc)[:300],
+                llm_ms=latency_ms,
+                total_ms=latency_ms,
+                currency=config.pricing.currency,
+            ),
+        )
         return {
             "ok": False,
             "status_code": 0,

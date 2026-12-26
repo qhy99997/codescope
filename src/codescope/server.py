@@ -62,7 +62,7 @@ logger = logging.getLogger("codescope.server")
 _SERENA_HINT = (
     "提示：仅在需要跨文件符号定义、全量引用或重构时再按需调用 codescope_lsp (Serena) 并执行 "
     "`activate_project(project=<workspace_root>)`（初始化分片阶段无需预激活）；若首次冷启动拉取较慢，"
-    "可在终端运行 `uvx --from git+https://github.com/oraios/serena serena --help` 预热缓存。"
+    "可在终端运行 `uvx --from git+https://github.com/oraios/serena@5e4f5cd173c7ff3eed37ee3f1de6c266b937c5dc serena --help` 预热缓存。"
 )
 
 _DOMAIN_CONTAINER_DIRS: frozenset[str] = frozenset(
@@ -480,7 +480,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             "Always verify target source files directly before editing. "
             "For symbol definitions and references, use codescope_lsp (Serena) and call "
             "activate_project(project=<workspace_root>) first; pre-warm with "
-            "`uvx --from git+https://github.com/oraios/serena serena --help` if needed."
+            "`uvx --from git+https://github.com/oraios/serena@5e4f5cd173c7ff3eed37ee3f1de6c266b937c5dc serena --help` if needed."
         ),
         log_level="WARNING",
     )
@@ -821,7 +821,10 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             data_dir=resolved_data_dir,
         )
         if answer.ok:
-            keepalive_mgr.record_real_activity(ws_root, module_id, cfg, hit_rate=answer.cache_hit_rate)
+            try:
+                keepalive_mgr.record_real_activity(ws_root, module_id, cfg, hit_rate=answer.cache_hit_rate)
+            except Exception as exc:
+                logger.warning("Failed to record keep-alive activity for %s/%s: %s", ws_root, module_id, exc)
         return answer.text
 
     @mcp.tool()
@@ -888,7 +891,10 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
 
         # Only record real activity for relevant modules so excluded modules are NOT pulled into keep-alive
         for ans in relevant_ok:
-            keepalive_mgr.record_real_activity(ws_root, ans.module_id, cfg, hit_rate=ans.cache_hit_rate)
+            try:
+                keepalive_mgr.record_real_activity(ws_root, ans.module_id, cfg, hit_rate=ans.cache_hit_rate)
+            except Exception as exc:
+                logger.warning("Failed to record keep-alive activity for %s/%s: %s", ws_root, ans.module_id, exc)
 
         summary_bits = [f"共 {len(answers)} 个查询"]
         if excluded:
@@ -926,15 +932,17 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         Honors .gitignore, noise/binary filters, secret-file blocking, and inline secret redaction.
         Returns `rel_path:line:text` matches.
         """
-        res = run_grep_search(
+        ws_root = Path(workspace_path).expanduser().resolve()
+        cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
+        res = await asyncio.to_thread(
+            run_grep_search,
             workspace_path,
             pattern,
             path_glob=path_glob,
             case_sensitive=case_sensitive,
             max_results=max_results,
+            ignore_globs=cfg.scanner.ignore_globs,
         )
-        ws_root = Path(workspace_path).expanduser().resolve()
-        cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
         telemetry.record(
             RequestTelemetry(
                 workspace_path=str(ws_root),
@@ -958,17 +966,18 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
     async def get_dashboard_url(open_in_browser: bool = False) -> str:
         """Return the standalone local CodeScope Web Dashboard URL (http://127.0.0.1:<port>) and optionally open it."""
         url, reused = dashboard_mgr.ensure_running(daemon=True)
+        display_url = dashboard_mgr.access_url or url
         opened_note = ""
         if open_in_browser:
             try:
-                webbrowser.open(url)
+                webbrowser.open(display_url)
                 opened_note = " (已尝试在默认浏览器打开)"
             except Exception as exc:
                 opened_note = f" (打开浏览器失败: {exc})"
 
         mode = "复用已有本地面板" if reused else "已启动本地面板"
         return (
-            f"CodeScope 独立网页管理面板地址：{url}{opened_note}\n"
+            f"CodeScope 独立网页管理面板地址：{display_url}{opened_note}\n"
             f"- 状态：{mode}\n"
             f"- 数据目录：{resolved_data_dir}\n"
             f"- 可在面板查看 Token 消耗、前缀缓存命中率、分阶段耗时、模块分片冷热水位，并热修改配置或测试 API 连通性。"

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
 
+import codescope.web_dashboard as web_dashboard
 from codescope.config import load_config
 from codescope.telemetry import RequestTelemetry, TelemetryStore
-from codescope.web_dashboard import DashboardServerManager
+from codescope.web_dashboard import DashboardServerManager, probe_dashboard_health
+from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore
 
 
 def _pick_free_port() -> int:
@@ -50,10 +57,12 @@ def test_dashboard_endpoints_config_masking_and_port_reuse(tmp_path: Path) -> No
     url1, reused1 = mgr1.ensure_running(host="127.0.0.1", port=port)
     assert reused1 is False
     assert url1 == f"http://127.0.0.1:{port}"
+    assert mgr1.auth_token and len(mgr1.auth_token) >= 32
+    assert mgr1.access_url == f"{url1}/?token={mgr1.auth_token}"
     assert (data_dir / "dashboard_url.txt").read_text(encoding="utf-8").strip() == url1
 
     try:
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": mgr1.auth_token}) as client:
             # 1. HTML SPA check (offline, zero external CDN links, panel visibility beats .stack)
             r_html = client.get(f"{url1}/")
             assert r_html.status_code == 200
@@ -62,6 +71,9 @@ def test_dashboard_endpoints_config_masking_and_port_reuse(tmp_path: Path) -> No
             assert "unpkg.com" not in r_html.text
             assert ".panel:not(.active) { display: none; }" in r_html.text
             assert ".panel.active.stack { display: flex; }" in r_html.text
+            assert "auth-modal-bg" in r_html.text
+            assert "visibilitychange" in r_html.text
+            assert "host: '127.0.0.1'" not in r_html.text
 
             # 2. Health endpoint
             r_health = client.get(f"{url1}/api/health")
@@ -69,6 +81,8 @@ def test_dashboard_endpoints_config_masking_and_port_reuse(tmp_path: Path) -> No
             health = r_health.json()
             assert health["ok"] is True
             assert health["service"] == "codescope-dashboard"
+            assert health["instance_id"]
+            assert "auth_token" not in health
 
             # 3. Config save + API key masking + preserve on blank
             r_cfg1 = client.post(
@@ -182,6 +196,8 @@ def test_dashboard_endpoints_config_masking_and_port_reuse(tmp_path: Path) -> No
         url2, reused2 = mgr2.ensure_running(host="127.0.0.1", port=port)
         assert reused2 is True
         assert url2 == url1
+        assert mgr2.auth_token == mgr1.auth_token
+        assert mgr2.access_url == mgr1.access_url
 
         # 9. Different data_dir on occupied port falls back cleanly to another free port
         other_data_dir = tmp_path / "other_data"
@@ -312,10 +328,11 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
 
             # Same-origin legitimate POST overriding base_url to a DIFFERENT host without a new api_key
             # must be refused (400) and NEVER forward the saved api_key to att_url!
+            auth_hdr = {"X-CodeScope-Token": mgr.auth_token or ""}
             r_exfil_ping = client.post(
                 f"{dash_url}/api/ping",
                 json={"base_url": att_url},
-                headers={"Origin": f"http://localhost:{dport}", "Sec-Fetch-Site": "same-origin"},
+                headers={"Origin": f"http://localhost:{dport}", "Sec-Fetch-Site": "same-origin", **auth_hdr},
             )
             assert r_exfil_ping.status_code == 400
             assert r_exfil_ping.json()["ok"] is False
@@ -323,7 +340,7 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
             r_exfil_models = client.post(
                 f"{dash_url}/api/models",
                 json={"base_url": att_url},
-                headers={"Origin": f"http://127.0.0.1:{dport}", "Sec-Fetch-Site": "same-origin"},
+                headers={"Origin": f"http://127.0.0.1:{dport}", "Sec-Fetch-Site": "same-origin", **auth_hdr},
             )
             assert r_exfil_models.status_code == 400
             assert r_exfil_models.json()["ok"] is False
@@ -332,13 +349,22 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
             r_bad_scheme = client.post(
                 f"{dash_url}/api/config",
                 json={"api": {"base_url": "file:///etc/passwd"}},
+                headers=auth_hdr,
             )
             assert r_bad_scheme.status_code == 400
 
-            # Invalid regex on /api/grep returns clean 400 JSON instead of crashing handler
+            # Initialize repo first (required by /api/grep boundary), then test invalid regex -> clean 400 JSON
+            r_init_repo = client.post(
+                f"{dash_url}/api/workspaces/init",
+                json={"workspace_path": str(repo), "generate_summaries": False},
+                headers=auth_hdr,
+            )
+            assert r_init_repo.status_code == 200
+
             r_bad_grep = client.post(
                 f"{dash_url}/api/grep",
                 json={"workspace_path": str(repo), "pattern": "(unclosed"},
+                headers=auth_hdr,
             )
             assert r_bad_grep.status_code == 400
             assert r_bad_grep.json()["ok"] is False
@@ -348,3 +374,465 @@ def test_security_workspace_config_isolation_csrf_and_key_exfil_protection(tmp_p
         mgr.stop()
         att_srv.shutdown()
         att_srv.server_close()
+
+
+def test_session_token_auth_cookie_redirect_grep_boundary_and_null_byte_safety(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    uninit_dir = tmp_path / "uninitialized_dir"
+    uninit_dir.mkdir()
+    (uninit_dir / "secret.txt").write_text("SHOULD_NOT_BE_SEARCHED\n", encoding="utf-8")
+
+    init_repo = tmp_path / "init_repo"
+    (init_repo / "src").mkdir(parents=True)
+    (init_repo / "ignored_dir").mkdir(parents=True)
+    (init_repo / "src" / "ok.py").write_text("NEEDLE_VISIBLE = 1\n", encoding="utf-8")
+    (init_repo / "ignored_dir" / "skip.py").write_text("NEEDLE_HIDDEN = 1\n", encoding="utf-8")
+    (init_repo / ".codescope.json").write_text(
+        json.dumps({"scanner": {"ignore_globs": ["ignored_dir/**"]}}),
+        encoding="utf-8",
+    )
+
+    port = _pick_free_port()
+    mgr = DashboardServerManager(data_dir=data_dir)
+    url, _ = mgr.ensure_running(host="127.0.0.1", port=port)
+    token = mgr.auth_token or ""
+    assert len(token) >= 32
+
+    try:
+        # 1. Unauthenticated /api/* endpoints (except /api/health & /api/auth) return 401
+        with httpx.Client(timeout=5.0) as anon:
+            assert anon.get(f"{url}/api/health").status_code == 200
+            assert anon.get(f"{url}/api/state").status_code == 401
+            assert anon.post(f"{url}/api/config", json={}).status_code == 401
+            assert anon.post(f"{url}/api/grep", json={"workspace_path": str(uninit_dir), "pattern": "x"}).status_code == 401
+
+            # Invalid token on GET /?token=... returns 403 and sets no cookie
+            r_bad_tok = anon.get(f"{url}/?token=wrong-token", follow_redirects=False)
+            assert r_bad_tok.status_code == 403
+            assert "set-cookie" not in {k.lower() for k in r_bad_tok.headers.keys()}
+
+            # POST /api/auth enforces CSRF checks (403/415) BEFORE auth (401)
+            r_auth_csrf = anon.post(
+                f"{url}/api/auth",
+                json={"token": "wrong-token"},
+                headers={"Origin": "http://localhost:3000"},
+            )
+            assert r_auth_csrf.status_code == 403
+            r_auth_host = anon.post(
+                f"{url}/api/auth",
+                json={"token": token},
+                headers={"Host": "evil.example.com"},
+            )
+            assert r_auth_host.status_code == 403
+            r_auth_ct = anon.post(
+                f"{url}/api/auth",
+                content=json.dumps({"token": token}),
+                headers={"Content-Type": "text/plain"},
+            )
+            assert r_auth_ct.status_code == 415
+            r_auth_bad = anon.post(
+                f"{url}/api/auth",
+                json={"token": "wrong-token"},
+                headers={"Origin": url},
+            )
+            assert r_auth_bad.status_code == 401
+
+        # 2. GET /?token=<valid> sets HttpOnly; SameSite=Strict cookie & 302 -> /
+        with httpx.Client(timeout=5.0) as cookie_client:
+            r_redir = cookie_client.get(f"{url}/?token={token}", follow_redirects=False)
+            assert r_redir.status_code == 302
+            assert r_redir.headers.get("Location") == "/"
+            assert r_redir.headers.get("Cache-Control") == "no-store"
+            set_cookie = r_redir.headers.get("Set-Cookie", "")
+            assert f"codescope_session={token}" in set_cookie
+            assert "HttpOnly" in set_cookie
+            assert "SameSite=Strict" in set_cookie
+            assert "Path=/" in set_cookie
+
+            # Subsequent /api/state works via stored cookie without X-CodeScope-Token header
+            r_state_cookie = cookie_client.get(f"{url}/api/state")
+            assert r_state_cookie.status_code == 200
+            assert r_state_cookie.json()["ok"] is True
+
+        # 3. POST /api/auth with valid token sets cookie that authenticates /api/state
+        with httpx.Client(timeout=5.0) as auth_post_client:
+            r_auth_ok = auth_post_client.post(
+                f"{url}/api/auth",
+                json={"token": token},
+                headers={"Origin": url},
+            )
+            assert r_auth_ok.status_code == 200
+            assert r_auth_ok.json()["ok"] is True
+            set_cookie2 = r_auth_ok.headers.get("Set-Cookie", "")
+            assert "HttpOnly" in set_cookie2 and "SameSite=Strict" in set_cookie2
+            assert auth_post_client.get(f"{url}/api/state").status_code == 200
+
+        # 4. Authenticated /api/grep rejects uninitialized dir (400) & honors ignore_globs on initialized repo
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": token}) as authed:
+            r_uninit_grep = authed.post(
+                f"{url}/api/grep",
+                json={"workspace_path": str(uninit_dir), "pattern": "SHOULD_NOT_BE_SEARCHED"},
+            )
+            assert r_uninit_grep.status_code == 400
+            assert r_uninit_grep.json()["ok"] is False
+
+            assert authed.post(
+                f"{url}/api/workspaces/init",
+                json={"workspace_path": str(init_repo), "generate_summaries": False},
+            ).status_code == 200
+
+            r_ok_grep = authed.post(
+                f"{url}/api/grep",
+                json={"workspace_path": str(init_repo), "pattern": "NEEDLE_"},
+            )
+            assert r_ok_grep.status_code == 200
+            matched_paths = [m["path"] for m in r_ok_grep.json()["matches"]]
+            assert "src/ok.py" in matched_paths
+            assert "ignored_dir/skip.py" not in matched_paths
+
+            # 5. Malformed query param with null byte returns clean HTTP 400 JSON (no crash)
+            r_null = authed.get(f"{url}/api/state?workspace=bad%00path")
+            assert r_null.status_code == 400
+            assert r_null.json()["ok"] is False
+    finally:
+        mgr.stop()
+
+
+def test_health_probe_blocks_redirects_and_rejects_mismatched_instance_id(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    target_hits: list[str] = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            target_hits.append(self.path)
+            payload = json.dumps(
+                {
+                    "ok": True,
+                    "service": "codescope-dashboard",
+                    "data_dir": str(data_dir),
+                    "instance_id": "secret-id",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    target_srv = ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+    target_port = target_srv.server_address[1]
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/api/health")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    redir_port = redir_srv.server_address[1]
+
+    class RogueSpoofHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            payload = json.dumps(
+                {
+                    "ok": True,
+                    "service": "codescope-dashboard",
+                    "data_dir": str(data_dir),
+                    "instance_id": "forged-attacker-instance-id",
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    rogue_srv = ThreadingHTTPServer(("127.0.0.1", 0), RogueSpoofHandler)
+    threading.Thread(target=rogue_srv.serve_forever, daemon=True).start()
+    rogue_port = rogue_srv.server_address[1]
+
+    mgr = DashboardServerManager(data_dir=data_dir)
+    mgr_restart = DashboardServerManager(data_dir=data_dir)
+    try:
+        # 1. Redirect probe must be blocked and target must never be contacted
+        assert probe_dashboard_health(f"http://127.0.0.1:{redir_port}") is None
+        assert target_hits == []
+
+        # 2. Rogue server squatting preferred port with forged instance_id must NOT be reused!
+        url_fresh, reused = mgr.ensure_running(host="127.0.0.1", port=rogue_port)
+        assert reused is False
+        assert url_fresh != f"http://127.0.0.1:{rogue_port}"
+        first_token = mgr.auth_token
+        sess1 = json.loads((data_dir / "dashboard_session.json").read_text(encoding="utf-8"))
+        assert sess1["auth_token"] == first_token
+        assert sess1["instance_id"]
+        first_instance_id = sess1["instance_id"]
+
+        # 3. stop() clears instance_id to "" while preserving auth_token across restarts
+        mgr.stop()
+        sess_stopped = json.loads((data_dir / "dashboard_session.json").read_text(encoding="utf-8"))
+        assert sess_stopped["auth_token"] == first_token
+        assert sess_stopped["instance_id"] == ""
+
+        # Restart reuses persistent auth_token and generates a brand-new instance_id
+        _, reused_restart = mgr_restart.ensure_running(host="127.0.0.1", port=0)
+        assert reused_restart is False
+        assert mgr_restart.auth_token == first_token
+        sess2 = json.loads((data_dir / "dashboard_session.json").read_text(encoding="utf-8"))
+        assert sess2["auth_token"] == first_token
+        assert sess2["instance_id"] and sess2["instance_id"] != first_instance_id
+    finally:
+        mgr.stop()
+        mgr_restart.stop()
+        target_srv.shutdown()
+        target_srv.server_close()
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        rogue_srv.shutdown()
+        rogue_srv.server_close()
+
+
+def test_dashboard_ipv6_loopback_binding(tmp_path: Path) -> None:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("::1", 0))
+    except OSError:
+        pytest.skip("Host OS has IPv6 loopback (::1) disabled")
+
+    data_dir = tmp_path / "ipv6_data"
+    mgr = DashboardServerManager(data_dir=data_dir)
+    mgr2 = DashboardServerManager(data_dir=data_dir)
+    try:
+        url, reused = mgr.ensure_running(host="::1", port=0)
+        assert reused is False
+        assert url.startswith("http://[::1]:")
+        assert mgr.access_url == f"{url}/?token={mgr.auth_token}"
+
+        health = probe_dashboard_health(url)
+        assert health is not None and health["ok"] is True
+
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": mgr.auth_token or ""}) as client:
+            r_state = client.get(f"{url}/api/state")
+            assert r_state.status_code == 200
+            assert r_state.json()["server"]["url"] == url
+
+        # Second manager reuses the live IPv6 instance cleanly
+        port_num = int(url.rsplit(":", 1)[1])
+        url2, reused2 = mgr2.ensure_running(host="::1", port=port_num)
+        assert reused2 is True
+        assert url2 == url
+    finally:
+        mgr.stop()
+
+
+def test_dashboard_remove_ordering_keepalive_fault_tolerance_and_shards_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    # 1. Verify /api/state shards cache hits on repeated polls and invalidates on disk changes
+    build_calls = 0
+    real_build = web_dashboard._build_shards_payload
+
+    def _spy_build(dd: Path, selected: str | None):
+        nonlocal build_calls
+        build_calls += 1
+        return real_build(dd, selected)
+
+    monkeypatch.setattr(web_dashboard, "_build_shards_payload", _spy_build)
+
+    mgr = DashboardServerManager(data_dir=data_dir)
+    url, _ = mgr.ensure_running(host="127.0.0.1", port=0)
+    try:
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": mgr.auth_token or ""}) as client:
+            assert client.post(
+                f"{url}/api/workspaces/init",
+                json={"workspace_path": str(repo), "generate_summaries": False},
+            ).status_code == 200
+
+            assert client.get(f"{url}/api/state").status_code == 200
+            assert build_calls == 1
+            # Immediate second poll with identical fingerprint reuses cached shards payload
+            assert client.get(f"{url}/api/state").status_code == 200
+            assert build_calls == 1
+
+            # Direct on-disk .codescope.json write invalidates fingerprint immediately
+            (repo / ".codescope.json").write_text(json.dumps({"context": {"update_mode": "cold_hot"}}), encoding="utf-8")
+            assert client.get(f"{url}/api/state").status_code == 200
+            assert build_calls == 2
+
+            # 2. Fault-tolerant KeepAliveManager.record_real_activity in /api/ask (H6)
+            WorkspaceStateStore(data_dir=data_dir).set_status(repo, STATUS_RUNNING)
+            from codescope.llm_client import ExpertAnswer
+
+            async def _fake_ask(**kwargs: Any) -> ExpertAnswer:
+                return ExpertAnswer(module_id=kwargs["module_id"], ok=True, text="COMPLETED_ANSWER")
+
+            def _boom_record(*args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("keepalive disk write failed")
+
+            monkeypatch.setattr(web_dashboard, "ask_module_async", _fake_ask)
+            monkeypatch.setattr(web_dashboard.KeepAliveManager, "record_real_activity", _boom_record)
+            mod_id = client.get(f"{url}/api/state").json()["shards_by_workspace"][str(repo.resolve())]["shards"][0]["module_id"]
+            r_ask = client.post(
+                f"{url}/api/ask",
+                json={"workspace_path": str(repo), "module_id": mod_id, "question": "hello", "enable_rg": False},
+            )
+            assert r_ask.status_code == 200
+            assert r_ask.json()["ok"] is True
+            assert r_ask.json()["text"] == "COMPLETED_ANSWER"
+
+            # 3. _handle_workspace_remove deletes WorkspaceStateStore BEFORE closing agy workers (H7)
+            events: list[str] = []
+            real_delete = WorkspaceStateStore.delete
+
+            def _spy_delete(self: WorkspaceStateStore, ws_path: str | Path) -> bool:
+                events.append("state_delete")
+                return real_delete(self, ws_path)
+
+            pool = web_dashboard.get_default_agy_pool()
+            real_close = pool.close_workspace_workers
+
+            async def _spy_close(ws_path: str | Path, *, data_dir: Path | None = None) -> int:
+                events.append("close_workers")
+                return await real_close(ws_path, data_dir=data_dir)
+
+            monkeypatch.setattr(WorkspaceStateStore, "delete", _spy_delete)
+            monkeypatch.setattr(pool, "close_workspace_workers", _spy_close)
+            r_rm = client.post(f"{url}/api/workspaces/remove", json={"workspace_path": str(repo)})
+            assert r_rm.status_code == 200
+            assert events == ["state_delete", "close_workers"]
+    finally:
+        mgr.stop()
+
+
+def test_malformed_ipv6_urls_and_concurrent_state_singleflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    # 1. probe_dashboard_health safely returns None on malformed IPv6 bracket URLs
+    assert probe_dashboard_health("http://[bad]:18765") is None
+    assert probe_dashboard_health("http://[::1") is None
+
+    data_dir = tmp_path / "sf_data"
+    repo = tmp_path / "sf_repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("VAL = 1\n", encoding="utf-8")
+
+    build_calls = 0
+    build_lock = threading.Lock()
+    real_build = web_dashboard._build_shards_payload
+
+    def _slow_build(dd: Path, selected: str | None):
+        nonlocal build_calls
+        with build_lock:
+            build_calls += 1
+        time.sleep(0.15)
+        return real_build(dd, selected)
+
+    monkeypatch.setattr(web_dashboard, "_build_shards_payload", _slow_build)
+
+    mgr = DashboardServerManager(data_dir=data_dir)
+    url, _ = mgr.ensure_running(host="127.0.0.1", port=0)
+    token = mgr.auth_token or ""
+    port = int(url.rsplit(":", 1)[1])
+
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            # 2. Malformed IPv6 bracket Origin / Referer and userinfo Origin return clean 403 (no 500/crash)
+            r_bad_origin = client.post(
+                f"{url}/api/auth",
+                json={"token": token},
+                headers={"Origin": "http://[bad]:1234"},
+            )
+            assert r_bad_origin.status_code == 403
+
+            r_bad_ref = client.post(
+                f"{url}/api/auth",
+                json={"token": token},
+                headers={"Referer": "http://[bad]:1234/path"},
+            )
+            assert r_bad_ref.status_code == 403
+
+            r_userinfo_origin = client.post(
+                f"{url}/api/auth",
+                json={"token": token},
+                headers={"Origin": f"http://user:pass@127.0.0.1:{port}"},
+            )
+            assert r_userinfo_origin.status_code == 403
+
+            # 3. Malformed IPv6 bracket request-target in POST returns clean 400 JSON (no 500/socket drop)
+            raw_req = (
+                f"POST http://[bad]:1234/api/auth HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: {url}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n"
+                "{}"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                sock.sendall(raw_req)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
+            assert raw_resp.startswith("HTTP/1.0 400") or raw_resp.startswith("HTTP/1.1 400")
+            body_part = raw_resp.split("\r\n\r\n", 1)[1]
+            assert json.loads(body_part)["ok"] is False
+
+            # 4. Concurrent /api/state single-flight triggers _build_shards_payload strictly ONCE
+            assert client.post(
+                f"{url}/api/workspaces/init",
+                json={"workspace_path": str(repo), "generate_summaries": False},
+                headers={"X-CodeScope-Token": token},
+            ).status_code == 200
+
+            n_workers = 6
+            barrier = threading.Barrier(n_workers)
+            statuses: list[int] = []
+            errors: list[Exception] = []
+
+            def _poll() -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    r = httpx.get(
+                        f"{url}/api/state",
+                        headers={"X-CodeScope-Token": token},
+                        timeout=5.0,
+                    )
+                    statuses.append(r.status_code)
+                    assert r.json()["ok"] is True
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_poll) for _ in range(n_workers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+
+            assert errors == []
+            assert statuses == [200] * n_workers
+            assert build_calls == 1
+    finally:
+        mgr.stop()

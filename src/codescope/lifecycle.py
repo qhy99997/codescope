@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +24,8 @@ from codescope.snapshot import (
 )
 from codescope.telemetry import TelemetryStore
 from codescope.workspace_state import STATUS_RUNNING, STATUS_STOPPED, WorkspaceStateStore
+
+logger = logging.getLogger("codescope.lifecycle")
 
 _BLOCKED_HOME_SUBDIRS: frozenset[str] = frozenset(
     {"desktop", "downloads", "documents", "pictures", "videos", "music", "appdata"}
@@ -96,7 +99,7 @@ async def start_workspace_lifecycle(
     ws_state = WorkspaceStateStore(data_dir=resolved_data_dir)
     pool = agy_pool or get_default_agy_pool()
     tel = telemetry or TelemetryStore(data_dir=resolved_data_dir)
-    ka = keepalive_mgr or KeepAliveManager(data_dir=resolved_data_dir)
+    ka = keepalive_mgr
 
     existing_plan = load_shard_plan(ws_root, data_dir=resolved_data_dir)
     auto_initialized = existing_plan is None
@@ -160,46 +163,69 @@ async def start_workspace_lifecycle(
                     module_ids=[s.module_id for s in target_shards],
                     allow_auto_rebase=True,
                 )
-                dirty = None if snapshot is not None else get_git_dirty_files(ws_root)
-                sem = asyncio.Semaphore(max(1, cfg.sharding.max_concurrency))
-                stopped_midway = False
+                target_shards = [s for s in plan.shards if include_tests or not s.is_test]
+                if not target_shards:
+                    warmup_skipped_reason = "no_matching_shards"
+                else:
+                    dirty = None if snapshot is not None else get_git_dirty_files(ws_root)
+                    sem = asyncio.Semaphore(max(1, cfg.sharding.max_concurrency))
+                    stopped_midway = False
 
-                async def _warm_one(mod_id: str) -> tuple[str, bool, float, bool]:
-                    nonlocal stopped_midway
-                    async with sem:
-                        if not ws_state.is_running(ws_root):
-                            stopped_midway = True
-                            return mod_id, False, 0.0, True
-                        ans = await probe_module_cache_async(
-                            plan=plan,
-                            scan=scan,
-                            module_id=mod_id,
-                            config=cfg,
-                            telemetry=tel,
-                            dirty_files=dirty,
-                            snapshot=snapshot,
-                            data_dir=resolved_data_dir,
-                            agy_pool=pool,
-                            allow_cold_init=True,
-                            question_preview="[Module Warmup]",
-                        )
-                        if not ws_state.is_running(ws_root):
-                            stopped_midway = True
-                            return mod_id, False, 0.0, True
-                        return mod_id, ans.ok, ans.cache_hit_rate, False
+                    async def _warm_one(mod_id: str) -> tuple[str, bool, float, bool]:
+                        nonlocal stopped_midway
+                        async with sem:
+                            try:
+                                if not ws_state.is_running(ws_root):
+                                    stopped_midway = True
+                                    return mod_id, False, 0.0, True
+                                ans = await probe_module_cache_async(
+                                    plan=plan,
+                                    scan=scan,
+                                    module_id=mod_id,
+                                    config=cfg,
+                                    telemetry=tel,
+                                    dirty_files=dirty,
+                                    snapshot=snapshot,
+                                    data_dir=resolved_data_dir,
+                                    agy_pool=pool,
+                                    allow_cold_init=True,
+                                    question_preview="[Module Warmup]",
+                                )
+                                if not ws_state.is_running(ws_root):
+                                    stopped_midway = True
+                                    return mod_id, False, 0.0, True
+                                return mod_id, ans.ok, ans.cache_hit_rate, False
+                            except Exception as exc:
+                                logger.warning(
+                                    "Warmup failed for module %s in %s: %s",
+                                    mod_id,
+                                    ws_root,
+                                    exc,
+                                )
+                                return mod_id, False, 0.0, False
 
-                results = await asyncio.gather(*(_warm_one(s.module_id) for s in target_shards))
-                for mod_id, ok, hit_rate, aborted in results:
-                    if aborted:
-                        continue
-                    if ok:
-                        warmed_count += 1
-                        if ws_state.is_running(ws_root):
-                            ka.record_real_activity(ws_root, mod_id, cfg, hit_rate=hit_rate)
-                    else:
-                        failed_modules.append(mod_id)
-                if stopped_midway:
-                    warmup_skipped_reason = "stopped_during_warmup"
+                    results = await asyncio.gather(*(_warm_one(s.module_id) for s in target_shards))
+                    for mod_id, ok, hit_rate, aborted in results:
+                        if aborted:
+                            continue
+                        if ok:
+                            warmed_count += 1
+                            if ws_state.is_running(ws_root):
+                                try:
+                                    if ka is None:
+                                        ka = KeepAliveManager(data_dir=resolved_data_dir)
+                                    ka.record_real_activity(ws_root, mod_id, cfg, hit_rate=hit_rate)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed to record keep-alive activity for %s/%s: %s",
+                                        ws_root,
+                                        mod_id,
+                                        exc,
+                                    )
+                        else:
+                            failed_modules.append(mod_id)
+                    if stopped_midway:
+                        warmup_skipped_reason = "stopped_during_warmup"
 
     current_status = ws_state.get_status(ws_root)
     warm_workers = pool.count_workspace_workers(ws_root, data_dir=resolved_data_dir)

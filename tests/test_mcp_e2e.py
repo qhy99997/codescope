@@ -156,14 +156,22 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                     "get_dashboard_url",
                 }
 
-                # 1. get_dashboard_url + verify live HTTP health
+                # 1. get_dashboard_url + verify live HTTP health and session token file
                 dash_out = _extract_text(await session.call_tool("get_dashboard_url", {"open_in_browser": False}))
                 m_url = re.search(r"http://127\.0\.0\.1:\d+", dash_out)
                 assert m_url is not None, f"Dashboard URL missing from output: {dash_out}"
+                assert "/?token=" in dash_out
                 dash_url = m_url.group(0)
+                session_data = json.loads((data_dir / "dashboard_session.json").read_text(encoding="utf-8"))
+                assert session_data.get("auth_token") and session_data.get("instance_id")
+                auth_headers = {"X-CodeScope-Token": session_data["auth_token"]}
                 health_resp = httpx.get(f"{dash_url}/api/health", timeout=3.0)
                 assert health_resp.status_code == 200
-                assert health_resp.json()["service"] == "codescope-dashboard"
+                health_json = health_resp.json()
+                assert health_json["service"] == "codescope-dashboard"
+                assert health_json["instance_id"] == session_data["instance_id"]
+                assert "auth_token" not in health_json
+                assert httpx.get(f"{dash_url}/api/state", timeout=3.0).status_code == 401
 
                 # 1b. Uninitialized workspace guard: list_modules, route_modules & ask_module must NOT auto-shard or call LLM
                 uninit_list = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
@@ -280,7 +288,7 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "低置信度告警" in route_del
                 assert "refund_webhook.py" not in route_del
 
-                # 4. grep_search
+                # 4. grep_search (also verifies scanner.ignore_globs is honored via M4)
                 grep_out = _extract_text(
                     await session.call_tool(
                         "grep_search",
@@ -289,6 +297,14 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 )
                 assert "bundled_rg" in grep_out
                 assert "auth/login.py:2:" in grep_out
+
+                grep_ignored = _extract_text(
+                    await session.call_tool(
+                        "grep_search",
+                        {"workspace_path": str(repo), "pattern": "GEN_TOKEN"},
+                    )
+                )
+                assert "generated/huge.py" not in grep_ignored
 
                 # 4b. start_workspace activates all experts (reusing existing shards)
                 start_out = _extract_text(
@@ -330,19 +346,19 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "Module `auth` (OK)" in par_out
                 assert "Module `payments` (OK)" in par_out
 
-                # Confirm background summaries completed and full telemetry (2 summaries + 1 ask + 2 parallel asks + 1 grep = 6)
+                # Confirm background summaries completed and full telemetry (2 summaries + 1 ask + 2 parallel asks + 2 greps = 7)
                 deadline = time.perf_counter() + 4.0
                 st: dict[str, Any] = {}
                 while time.perf_counter() < deadline:
-                    st = httpx.get(f"{dash_url}/api/state", timeout=3.0).json()
+                    st = httpx.get(f"{dash_url}/api/state", headers=auth_headers, timeout=3.0).json()
                     if st["summary"]["by_kind"].get("summary", {}).get("requests", 0) >= 2:
                         break
                     await asyncio.sleep(0.05)
 
-                assert st["summary"]["total_requests"] == 6
+                assert st["summary"]["total_requests"] == 7
                 assert st["summary"]["by_kind"]["ask"]["requests"] == 3
                 assert st["summary"]["by_kind"]["summary"]["requests"] == 2
-                assert st["summary"]["by_kind"]["grep"]["requests"] == 1
+                assert st["summary"]["by_kind"]["grep"]["requests"] == 2
                 assert len(st["keepalive"]["experts"]) == 2
 
                 # Verify persisted shards.json picked up the background LLM summaries and running state is visible
@@ -509,7 +525,9 @@ async def test_mcp_e2e_large_repo_folding_and_not_in_module_pruning(tmp_path: Pa
                 dash_out = _extract_text(await session.call_tool("get_dashboard_url", {"open_in_browser": False}))
                 m_url = re.search(r"http://127\.0\.0\.1:\d+", dash_out)
                 assert m_url is not None
-                st = httpx.get(f"{m_url.group(0)}/api/state", timeout=3.0).json()
+                session_data = json.loads((data_dir / "dashboard_session.json").read_text(encoding="utf-8"))
+                auth_headers = {"X-CodeScope-Token": session_data["auth_token"]}
+                st = httpx.get(f"{m_url.group(0)}/api/state", headers=auth_headers, timeout=3.0).json()
                 ka_mods = [e["module_id"] for e in st["keepalive"]["experts"]]
                 assert ka_mods == ["auth"]
                 assert st["keepalive"]["experts"][0]["sleep_reason"] is None
@@ -519,7 +537,7 @@ async def test_mcp_e2e_large_repo_folding_and_not_in_module_pruning(tmp_path: Pa
                     await session.call_tool("stop_workspace", {"all_workspaces": True})
                 )
                 assert "已停止全部工作区专家" in stop_all_out
-                st_after = httpx.get(f"{m_url.group(0)}/api/state", timeout=3.0).json()
+                st_after = httpx.get(f"{m_url.group(0)}/api/state", headers=auth_headers, timeout=3.0).json()
                 assert st_after["keepalive"]["experts"][0]["sleep_reason"] == "workspace_stopped"
     finally:
         mock_srv.shutdown()

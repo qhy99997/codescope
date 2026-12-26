@@ -120,3 +120,69 @@ def test_git_dirty_file_routed_to_hot_zone(tmp_path: Path) -> None:
     prompt = assemble_module_prompt(plan, scan2, mod_id, "Check dirty routing")
     assert "src/dirty.py" in prompt.hot_files
     assert "src/clean.py" in prompt.cold_files
+
+
+def test_m6_and_c2_git_dirty_files_preserves_dotfiles_and_uses_safe_flags(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from codescope import prompt_builder as pb_mod
+    from codescope.prompt_builder import get_git_dirty_files
+
+    repo = tmp_path / "dotfile_repo"
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".config").mkdir(parents=True)
+
+    ci_yml = repo / ".github" / "workflows" / "ci.yml"
+    eslint = repo / ".eslintrc.json"
+    old_cfg = repo / ".config" / "old.json"
+    ci_yml.write_text("name: ci\n", encoding="utf-8")
+    eslint.write_text('{"root": true}\n', encoding="utf-8")
+    old_cfg.write_text('{"v": 1}\n', encoding="utf-8")
+
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Modify .github/workflows/ci.yml, modify .eslintrc.json, and git mv .config/old.json -> .config/new.json
+    ci_yml.write_text("name: ci-updated\n", encoding="utf-8")
+    eslint.write_text('{"root": false}\n', encoding="utf-8")
+    subprocess.run(
+        ["git", "mv", ".config/old.json", ".config/new.json"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    recorded_cmds: list[list[str]] = []
+    real_run = pb_mod.subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        recorded_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(pb_mod.subprocess, "run", _spy_run)
+
+    dirty = get_git_dirty_files(repo)
+    assert ".github/workflows/ci.yml" in dirty
+    assert ".eslintrc.json" in dirty
+    assert ".config/new.json" in dirty
+    assert ".config/old.json" in dirty
+    assert "github/workflows/ci.yml" not in dirty
+    assert "eslintrc.json" not in dirty
+    assert "config/old.json" not in dirty
+
+    assert recorded_cmds
+    joined = " ".join(recorded_cmds[0])
+    for expected in (
+        "-c core.fsmonitor=false",
+        "-c core.quotepath=false",
+        "-c diff.external=",
+        "-c diff.noprefix=false",
+        "-c diff.mnemonicPrefix=false",
+        "--literal-pathspecs",
+        "status --porcelain -z -uall",
+    ):
+        assert expected in joined
+

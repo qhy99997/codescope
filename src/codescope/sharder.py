@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -17,6 +16,7 @@ from typing import Any
 
 from codescope import get_data_dir
 from codescope.config import ShardingConfig
+from codescope.fs_atomic import atomic_write_text, read_text_with_retry
 from codescope.scanner import ScannedFile, ScanResult, scan_workspace
 
 _ROOT_SHARED_NAMES: frozenset[str] = frozenset(
@@ -668,14 +668,15 @@ class _PoolGlobIndex:
                     prev = self.direct_dir.get(prefix)
                     if prev is None or score > prev[0]:
                         self.direct_dir[prefix] = (score, shard)
-                elif not any(ch in pat for ch in ("*", "?", "[")):
-                    score = 100_000 + len(pat)
-                    prev = self.exact.get(pat)
-                    if prev is None or score > prev[0]:
-                        self.exact[pat] = (score, shard)
                 else:
-                    # Could match exact literal too if path contains glob chars, plus fnmatch fallback
-                    self.wildcards.append((pat, 5_000 + len(pat), shard))
+                    # Always register literal exact match (score 100,000+len) so filenames
+                    # containing `[`, `]`, or `?` (e.g. Next.js `app/posts/[id].tsx`) beat `dir/*`.
+                    exact_score = 100_000 + len(pat)
+                    prev = self.exact.get(pat)
+                    if prev is None or exact_score > prev[0]:
+                        self.exact[pat] = (exact_score, shard)
+                    if any(ch in pat for ch in ("*", "?", "[")):
+                        self.wildcards.append((pat, 5_000 + len(pat), shard))
 
     def match(self, rel_path: str) -> ShardSpec:
         # 1. Exact path match (score 100,000+) always dominates
@@ -749,20 +750,9 @@ def resolve_shard_files(plan: ShardPlan, scan: ScanResult) -> dict[str, list[Sca
 
 def save_shard_plan(plan: ShardPlan, data_dir: str | Path | None = None) -> Path:
     path = get_shards_state_path(plan.workspace_path, data_dir=data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".shards_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(plan.to_dict(), handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    lock_path = path.parent / ".state.lock"
+    payload = json.dumps(plan.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(path, payload, encoding="utf-8", lock_path=lock_path)
     return path
 
 
@@ -770,10 +760,15 @@ def load_shard_plan(workspace_path: str | Path, data_dir: str | Path | None = No
     path = get_shards_state_path(workspace_path, data_dir=data_dir)
     if not path.is_file():
         return None
+    lock_path = path.parent / ".state.lock"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        text = read_text_with_retry(path, encoding="utf-8", lock_path=lock_path)
+    except (FileNotFoundError, UnicodeDecodeError):
+        return None
+    try:
+        data = json.loads(text)
         return ShardPlan.from_dict(data)
-    except Exception:
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
 
 
@@ -784,7 +779,12 @@ def list_persisted_shard_plans(data_dir: str | Path | None = None) -> list[Shard
     plans: list[ShardPlan] = []
     for shards_file in sorted(state_root.glob("*/shards.json")):
         try:
-            data = json.loads(shards_file.read_text(encoding="utf-8"))
+            text = read_text_with_retry(
+                shards_file,
+                encoding="utf-8",
+                lock_path=shards_file.parent / ".state.lock",
+            )
+            data = json.loads(text)
             plans.append(ShardPlan.from_dict(data))
         except Exception:
             continue
@@ -819,6 +819,7 @@ def ensure_shard_plan(
             return existing, scan, False
 
     plan = build_shard_plan(scan, sharding_cfg)
+    snapshot = build_baseline_snapshot(plan, scan)
+    save_baseline_snapshot(snapshot, data_dir=data_dir)
     save_shard_plan(plan, data_dir=data_dir)
-    save_baseline_snapshot(build_baseline_snapshot(plan, scan), data_dir=data_dir)
     return plan, scan, True

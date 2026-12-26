@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from pathlib import Path
+import asyncio
+import json
+import shutil
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from codescope.config import ApiConfig, CodeScopeConfig, KeepAliveConfig, PricingConfig
-from codescope.keepalive import KeepAliveManager, make_provider_key
+from codescope.keepalive import KeepAliveManager, make_expert_key, make_provider_key
 from codescope.llm_client import ExpertAnswer
+from codescope.scanner import scan_workspace
+from codescope.sharder import build_shard_plan, get_shards_state_path, save_shard_plan
 from codescope.telemetry import RequestTelemetry, TelemetryStore
-from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore
+from codescope.workspace_state import STATUS_RUNNING, STATUS_STOPPED, WorkspaceStateStore
 
 
 class _FakeClock:
@@ -317,3 +324,403 @@ def test_telemetry_migrates_legacy_db_without_kind_column(tmp_path: Path) -> Non
     assert rows[0]["kind"] == "ask"
     assert rows[0]["tool_loop_cost"] == 0.0
     assert store.get_summary()["by_kind"]["ask"]["requests"] == 1
+
+
+def test_keepalive_sqlite_wal_persistence_and_legacy_json_migration(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    ws = (tmp_path / "repo").resolve()
+    ws.mkdir()
+    cfg = _make_cfg(initial_minutes=30, step_up_minutes=10)
+    pkey = make_provider_key(cfg.api.base_url, cfg.api.model)
+    ekey = make_expert_key(ws, "core")
+
+    legacy_payload = {
+        "version": 1,
+        "global_last_real_ask_at": 1_700_000_500.0,
+        "providers": {
+            pkey: {
+                "provider_key": pkey,
+                "mode": "locked",
+                "current_interval_min": 25,
+                "last_confirmed_hit_min": 25,
+                "failed_upper_min": 30,
+                "consecutive_locked_misses": 0,
+                "last_probe_at": 1_700_000_400.0,
+                "last_probe_result": "25m locked",
+                "total_probes": 3,
+                "total_hits": 2,
+            }
+        },
+        "experts": {
+            ekey: {
+                "expert_key": ekey,
+                "workspace_path": str(ws),
+                "module_id": "core",
+                "provider_key": pkey,
+                "last_real_ask_at": 1_700_000_500.0,
+                "last_activity_at": 1_700_000_500.0,
+                "refreshes_since_real_ask": 1,
+                "paused_after_miss": False,
+                "last_hit_rate": 0.92,
+            }
+        },
+    }
+    (data_dir / "keepalive_state.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    clock = _FakeClock(start=1_700_000_600.0)
+    mgr = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    db_path = data_dir / "keepalive.db"
+    assert db_path.is_file()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+    finally:
+        conn.close()
+    assert mode == "wal"
+
+    snap = mgr.get_snapshot(cfg=cfg)
+    assert snap["active_provider"]["mode"] == "locked"
+    assert snap["active_provider"]["current_interval_min"] == 25
+    assert len(snap["experts"]) == 1
+    assert snap["experts"][0]["module_id"] == "core"
+    assert snap["experts"][0]["last_hit_rate"] == pytest.approx(0.92)
+
+    # Removing workspace must NOT be re-imported from legacy JSON on a new manager instance
+    assert mgr.remove_workspace(ws) == 1
+    mgr2 = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    assert mgr2.get_snapshot(cfg=cfg)["experts"] == []
+    assert mgr2.get_snapshot(cfg=cfg)["active_provider"]["mode"] == "locked"
+
+    # Clean handle release on Windows
+    shutil.rmtree(data_dir)
+    assert not data_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_keepalive_concurrent_multi_instance_activity_and_atomic_probe_lease(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    WorkspaceStateStore(data_dir=data_dir).set_status(ws, STATUS_RUNNING)
+    cfg = _make_cfg(
+        initial_minutes=20,
+        step_up_minutes=10,
+        expert_idle_sleep_minutes=240,
+        global_idle_sleep_minutes=240,
+    )
+    clock = _FakeClock(start=1_700_000_000.0)
+
+    # 1. Concurrent multi-instance record_real_activity preserves all experts (no lost JSON overwrite)
+    def _record_one(idx: int) -> None:
+        inst = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+        inst.record_real_activity(ws, f"mod_{idx}", cfg, hit_rate=0.8)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_record_one, range(12)))
+
+    checker = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    assert len(checker.get_snapshot(cfg=cfg)["experts"]) == 12
+
+    # 2. Concurrent run_tick_async racing on a single due expert executes ONLY ONE probe via atomic lease
+    lease_dir = tmp_path / "lease_data"
+    WorkspaceStateStore(data_dir=lease_dir).set_status(ws, STATUS_RUNNING)
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    probe_calls: list[str] = []
+
+    async def slow_probe(ws_path: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        probe_calls.append(mod)
+        probe_started.set()
+        await release_probe.wait()
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=0.95)
+
+    mgr1 = KeepAliveManager(data_dir=lease_dir, now_fn=clock, probe_fn=slow_probe)
+    mgr2 = KeepAliveManager(data_dir=lease_dir, now_fn=clock, probe_fn=slow_probe)
+    mgr1.record_real_activity(ws, "mod_only", cfg)
+    clock.advance_min(20)
+
+    t1 = asyncio.create_task(mgr1.run_tick_async(cfg=cfg))
+    await probe_started.wait()
+    # While t1 holds the lease, mgr2 sees probe_in_flight_until > now and must NOT probe!
+    res2 = await mgr2.run_tick_async(cfg=cfg)
+    assert res2["probed"] is False
+    assert len(probe_calls) == 1
+
+    release_probe.set()
+    res1 = await t1
+    assert res1["probed"] is True
+    assert res1["module_id"] == "mod_only"
+    assert probe_calls == ["mod_only"]
+
+    # Lease is cleared back to 0.0 after completion
+    ekey = make_expert_key(ws, "mod_only")
+    assert mgr1.experts[ekey].probe_in_flight_until == 0.0
+
+    # 3. Cancelled probe releases lease in finally so subsequent ticks are not stuck
+    cancel_started = asyncio.Event()
+
+    async def cancellable_probe(ws_path: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        cancel_started.set()
+        await asyncio.sleep(60)
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=0.95)
+
+    mgr3 = KeepAliveManager(data_dir=lease_dir, now_fn=clock, probe_fn=cancellable_probe)
+    clock.advance_min(30)  # interval stepped up to 30m after HIT
+    t_cancel = asyncio.create_task(mgr3.run_tick_async(cfg=cfg))
+    await cancel_started.wait()
+    t_cancel.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_cancel
+
+    with mgr3._lock:
+        due_after_cancel = mgr3.select_next_probe_locked(clock(), cfg)
+    assert due_after_cancel is not None and due_after_cancel.module_id == "mod_only"
+    assert due_after_cancel.probe_in_flight_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_keepalive_default_probe_does_not_recreate_shards_and_respects_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    repo_removed = tmp_path / "removed_repo"
+    (repo_removed / "src").mkdir(parents=True)
+    (repo_removed / "src" / "a.py").write_text("X = 1\n", encoding="utf-8")
+    WorkspaceStateStore(data_dir=data_dir).set_status(repo_removed, STATUS_RUNNING)
+
+    cfg = _make_cfg()
+    mgr = KeepAliveManager(data_dir=data_dir)
+    tel = TelemetryStore(data_dir=data_dir)
+
+    # 1. Missing shards.json -> returns error immediately and NEVER recreates shards.json
+    ans_missing = await mgr._default_probe(str(repo_removed), "src", cfg, tel)
+    assert ans_missing.ok is False
+    assert "shards missing" in ans_missing.error_message.lower()
+    assert not get_shards_state_path(repo_removed, data_dir=data_dir).exists()
+
+    # 2. Existing shards.json but workspace stopped -> aborts before calling probe_module_cache_async
+    scan = scan_workspace(repo_removed)
+    plan = build_shard_plan(scan, cfg.sharding)
+    save_shard_plan(plan, data_dir=data_dir)
+    WorkspaceStateStore(data_dir=data_dir).set_status(repo_removed, STATUS_STOPPED)
+
+    called = False
+
+    async def _fail_if_called(**_kwargs):
+        nonlocal called
+        called = True
+        return ExpertAnswer(module_id="src", ok=True, text="OK", cache_hit_rate=1.0)
+
+    monkeypatch.setattr("codescope.keepalive.probe_module_cache_async", _fail_if_called)
+    ans_stopped = await mgr._default_probe(str(repo_removed), plan.shards[0].module_id, cfg, tel)
+    assert ans_stopped.ok is False
+    assert "stopped" in ans_stopped.error_message.lower()
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_keepalive_pc_sleep_stale_guard_pauses_long_idle_experts(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    probed: list[str] = []
+
+    async def always_hit(ws: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        probed.append(mod)
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=0.98)
+
+    data_dir = tmp_path / "data"
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    WorkspaceStateStore(data_dir=data_dir).set_status(ws, STATUS_RUNNING)
+
+    cfg = _make_cfg(
+        initial_minutes=20,
+        step_up_minutes=10,
+        step_down_minutes=5,
+        expert_idle_sleep_minutes=300,
+        global_idle_sleep_minutes=300,
+    )
+    mgr = KeepAliveManager(data_dir=data_dir, now_fn=clock, probe_fn=always_hit)
+
+    # 1. probing_up: PC sleeps 60m (>= max(20*1.5, 20+5)=30m) -> stale mod_stale paused, no probe fired!
+    mgr.record_real_activity(ws, "mod_stale", cfg)
+    clock.advance_min(60)
+    res_sleep = await mgr.run_tick_async(cfg=cfg)
+    assert res_sleep["probed"] is False
+    assert probed == []
+
+    # Persisted paused_after_miss=True survives reload in a fresh KeepAliveManager
+    reloaded = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    assert reloaded.experts[make_expert_key(ws, "mod_stale")].paused_after_miss is True
+
+    # 2. locked mode with failed_upper_min=30 & current_interval_min=20:
+    #    mod_old is 35m idle (stale >= failed_upper_min=30m) while mod_fresh is 22m idle (valid).
+    #    Stale mod_old is paused & skipped; fresh mod_fresh IS probed!
+    data_dir2 = tmp_path / "data_locked"
+    WorkspaceStateStore(data_dir=data_dir2).set_status(ws, STATUS_RUNNING)
+    outcomes = [0.99, 0.01, 0.97]  # 20m HIT -> 30m MISS (locks 20m, failed_upper=30m) -> 22m HIT on mod_fresh
+
+    async def scripted_probe(ws_p: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        probed.append(mod)
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=outcomes.pop(0))
+
+    mgr_l = KeepAliveManager(data_dir=data_dir2, now_fn=clock, probe_fn=scripted_probe)
+    mgr_l.record_real_activity(ws, "mod_cal", cfg)
+    clock.advance_min(20)
+    assert (await mgr_l.run_tick_async(cfg=cfg))["current_interval_min"] == 30
+    clock.advance_min(30)
+    r_lock = await mgr_l.run_tick_async(cfg=cfg)
+    assert r_lock["mode"] == "locked" and r_lock["current_interval_min"] == 20
+
+    probed.clear()
+    mgr_l.record_real_activity(ws, "mod_old", cfg)
+    clock.advance_min(13)
+    mgr_l.record_real_activity(ws, "mod_fresh", cfg)
+    clock.advance_min(22)  # mod_old is 35m idle (>= 30m failed_upper_min), mod_fresh is 22m idle (< 30m)
+    r_fresh = await mgr_l.run_tick_async(cfg=cfg)
+    assert r_fresh["probed"] is True
+    assert r_fresh["module_id"] == "mod_fresh"
+    # Next tick sees only mod_old (35m idle >= 30m) -> pauses mod_old without probing!
+    r_stale = await mgr_l.run_tick_async(cfg=cfg)
+    assert r_stale["probed"] is False
+    assert mgr_l.experts[make_expert_key(ws, "mod_old")].paused_after_miss is True
+    assert probed == ["mod_fresh"]
+
+
+def test_workspace_state_transient_sqlite_error_is_failsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "ws_state_data"
+    repo_a = tmp_path / "repo_a"
+    repo_untracked = tmp_path / "repo_untracked"
+    repo_a.mkdir()
+    repo_untracked.mkdir()
+
+    store = WorkspaceStateStore(data_dir=data_dir)
+    store.set_status(repo_a, STATUS_RUNNING)
+    assert store.is_running(repo_a) is True
+    assert store.is_running(repo_untracked) is False
+
+    def _raise_locked(self) -> dict:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(WorkspaceStateStore, "_list_all_strict", _raise_locked)
+
+    # list_status_keys_if_exists returns None (not empty set!) so callers do NOT falsely reap running workers
+    assert WorkspaceStateStore.list_status_keys_if_exists(data_dir, STATUS_RUNNING) is None
+    assert WorkspaceStateStore.is_stopped_if_tracked(data_dir, repo_a) is False
+    # list_all stays backward-compatible returning {}
+    assert store.list_all() == {}
+    # is_running remains fail-closed on missing rows
+    assert store.is_running(repo_untracked) is False
+
+
+@pytest.mark.asyncio
+async def test_keepalive_lease_released_on_telemetry_init_error_and_cas_preserves_newer_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "lease_cas_data"
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    WorkspaceStateStore(data_dir=data_dir).set_status(ws, STATUS_RUNNING)
+    cfg = _make_cfg(
+        initial_minutes=20,
+        step_up_minutes=10,
+        expert_idle_sleep_minutes=240,
+        global_idle_sleep_minutes=240,
+    )
+    clock = _FakeClock(start=1_700_000_000.0)
+    ekey = make_expert_key(ws, "mod_a")
+
+    # 1. TelemetryStore init failure inside run_tick_async MUST release the claimed lease via finally
+    mgr_err = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    mgr_err.record_real_activity(ws, "mod_a", cfg)
+    clock.advance_min(20)
+
+    real_telemetry_cls = TelemetryStore
+
+    def _broken_telemetry(*_args, **_kwargs):
+        raise sqlite3.OperationalError("telemetry.db locked on init")
+
+    monkeypatch.setattr("codescope.keepalive.TelemetryStore", _broken_telemetry)
+    with pytest.raises(sqlite3.OperationalError, match="telemetry.db locked"):
+        await mgr_err.run_tick_async(cfg=cfg)
+
+    # Lease must be cleared back to 0.0 (zero leak), so expert is immediately eligible again
+    monkeypatch.setattr("codescope.keepalive.TelemetryStore", real_telemetry_cls)
+    fresh = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    assert fresh.experts[ekey].probe_in_flight_until == 0.0
+    with fresh._lock:
+        due = fresh.select_next_probe_locked(clock(), cfg)
+    assert due is not None and due.module_id == "mod_a"
+
+    # 2. Stalled probe1 whose lease expired MUST NOT clear probe2's newer active lease (CAS check)
+    p1_started = asyncio.Event()
+    p2_started = asyncio.Event()
+    p2_release = asyncio.Event()
+
+    async def probe1(_ws: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        p1_started.set()
+        await asyncio.sleep(60)
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=0.95)
+
+    async def probe2(_ws: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        p2_started.set()
+        await p2_release.wait()
+        return ExpertAnswer(module_id=mod, ok=True, text="OK", cache_hit_rate=0.95)
+
+    mgr1 = KeepAliveManager(data_dir=data_dir, now_fn=clock, probe_fn=probe1)
+    mgr2 = KeepAliveManager(data_dir=data_dir, now_fn=clock, probe_fn=probe2)
+    mgr3 = KeepAliveManager(data_dir=data_dir, now_fn=clock, probe_fn=probe2)
+
+    t1 = asyncio.create_task(mgr1.run_tick_async(cfg=cfg))
+    await p1_started.wait()
+    lease1 = mgr1.experts[ekey].probe_in_flight_until
+    assert lease1 > clock()
+
+    # Clock advances past lease1 (+125s, still well below stale guard), so mgr2 legitimately acquires lease2
+    clock.now += 125.0
+    t2 = asyncio.create_task(mgr2.run_tick_async(cfg=cfg))
+    await p2_started.wait()
+    lease2 = mgr2.experts[ekey].probe_in_flight_until
+    assert lease2 > lease1
+
+    # Cancel stalled t1 -> its finally runs CAS clear with expected_lease_until=lease1 and MUST NOT clobber lease2!
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    checker = KeepAliveManager(data_dir=data_dir, now_fn=clock)
+    assert checker.experts[ekey].probe_in_flight_until == pytest.approx(lease2)
+    # Concurrent mgr3 still sees mgr2's active lease and does not double-probe
+    assert (await mgr3.run_tick_async(cfg=cfg))["probed"] is False
+
+    # Allow mgr2 to complete cleanly and release lease2
+    p2_release.set()
+    res2 = await t2
+    assert res2["probed"] is True
+    assert KeepAliveManager(data_dir=data_dir, now_fn=clock).experts[ekey].probe_in_flight_until == 0.0
+
+
+def test_keepalive_malformed_legacy_json_structure_does_not_crash_init(tmp_path: Path) -> None:
+    cfg = _make_cfg()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+
+    corrupt_payloads = [
+        {"global_last_real_ask_at": 1_700_000_000.0, "providers": "corrupt", "experts": ["bad"]},
+        {"global_last_real_ask_at": 1_700_000_000.0, "providers": {"p1": {}}, "experts": "not_a_dict"},
+        {"global_last_real_ask_at": 1_700_000_000.0, "providers": 123, "experts": {}},
+    ]
+    for idx, payload in enumerate(corrupt_payloads):
+        dd = tmp_path / f"corrupt_{idx}"
+        dd.mkdir(parents=True)
+        (dd / "keepalive_state.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        mgr = KeepAliveManager(data_dir=dd)
+        assert mgr.providers == {}
+        assert mgr.experts == {}
+        # Subsequent real activity works normally on the initialized SQLite DB
+        mgr.record_real_activity(ws, "core", cfg, hit_rate=0.9)
+        assert len(mgr.get_snapshot(cfg=cfg)["experts"]) == 1

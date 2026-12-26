@@ -297,7 +297,7 @@ def test_context_config_workspace_override_and_dashboard_roundtrip(tmp_path: Pat
     mgr = DashboardServerManager(data_dir=data_dir)
     url, _ = mgr.ensure_running(host="127.0.0.1", port=port)
     try:
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=5.0, headers={"X-CodeScope-Token": mgr.auth_token or ""}) as client:
             r_save = client.post(
                 f"{url}/api/config",
                 json={
@@ -420,3 +420,311 @@ def test_mega_repo_bounded_tree_fast_scan_and_indexed_shard_matching(tmp_path: P
                         best_sc = sc
                         best_s = s.module_id
             assert sid == best_s, f"Mismatch on {sf.rel_path}: indexed={sid} linear={best_s}"
+
+
+def test_c1_python_function_diff_single_line_edit_and_eof_append(tmp_path: Path) -> None:
+    from codescope.snapshot import _python_function_context_diff
+
+    # 16-line function with a 1-line edit in the middle -> must NOT delete the whole function
+    old_lines = ["def calculate_pipeline(x: int) -> int:"]
+    for i in range(1, 15):
+        old_lines.append(f"    step_{i} = x + {i}")
+    old_lines.append("    return step_14")
+    old_text = "\n".join(old_lines) + "\n"
+    new_text = old_text.replace("step_10 = x + 10", "step_10 = x + 1000")
+
+    diff_text, fell_back = _python_function_context_diff(
+        "src/pipe.py",
+        old_text,
+        new_text,
+        fallback_context_lines=3,
+        max_function_lines=200,
+    )
+    assert fell_back is False
+    body_lines = [ln for ln in diff_text.splitlines() if not ln.startswith(("---", "+++", "@@"))]
+    minus_lines = [ln for ln in body_lines if ln.startswith("-")]
+    plus_lines = [ln for ln in body_lines if ln.startswith("+")]
+    context_lines = [ln for ln in body_lines if ln.startswith(" ")]
+
+    assert minus_lines == ["-    step_10 = x + 10"]
+    assert plus_lines == ["+    step_10 = x + 1000"]
+    assert len(context_lines) == 15
+    assert " def calculate_pipeline(x: int) -> int:" in context_lines
+
+    # Appending a new function at EOF -> MUST appear in diff (both n=3 and pure-insert n=0)
+    appended_text = old_text + "\ndef appended_at_eof(y: int) -> int:\n    return y * 42\n"
+    eof_diff, _ = _python_function_context_diff(
+        "src/pipe.py",
+        old_text,
+        appended_text,
+        fallback_context_lines=3,
+        max_function_lines=200,
+    )
+    assert "+def appended_at_eof(y: int) -> int:" in eof_diff
+    assert "+    return y * 42" in eof_diff
+
+    eof_diff_n0, _ = _python_function_context_diff(
+        "src/pipe.py",
+        old_text,
+        appended_text,
+        fallback_context_lines=0,
+        max_function_lines=200,
+    )
+    assert "+def appended_at_eof(y: int) -> int:" in eof_diff_n0
+    assert "+    return y * 42" in eof_diff_n0
+
+    # End-to-end non-git Layer 4 overlay check for EOF function append
+    repo = tmp_path / "eof_repo"
+    data_dir = tmp_path / "eof_data"
+    (repo / "pkg").mkdir(parents=True)
+    target = repo / "pkg" / "pipe.py"
+    target.write_text(old_text, encoding="utf-8")
+
+    plan, _, _ = ensure_shard_plan(repo, ShardingConfig(), data_dir=data_dir)
+    snap = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap is not None
+
+    target.write_text(appended_text, encoding="utf-8")
+    scan1 = scan_workspace(repo)
+    overlay = compute_module_diff_overlay(plan, scan1, snap, plan.shards[0].module_id, ContextConfig())
+    assert overlay.diff_engine == "difflib"
+    assert "+def appended_at_eof(y: int) -> int:" in overlay.layer4_text
+    assert "+    return y * 42" in overlay.layer4_text
+
+
+def test_c2_git_safe_flags_batching_and_non_ascii_chinese_filename(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from codescope import snapshot as snapshot_mod
+
+    repo = tmp_path / "c2_git_repo"
+    data_dir = tmp_path / "c2_data"
+    zh_dir = repo / "模块"
+    zh_dir.mkdir(parents=True)
+    zh_file = zh_dir / "中文计算.py"
+    zh_file.write_text("def 计算总量(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    _init_git_repo(repo)
+
+    # Enable hostile git configs that would break unsafe git invocations
+    subprocess.run(["git", "config", "core.quotepath", "true"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.mnemonicPrefix", "true"], cwd=repo, check=True, capture_output=True)
+
+    plan, _, _ = ensure_shard_plan(repo, ShardingConfig(), data_dir=data_dir)
+    snap = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap is not None and len(snap.baseline_git_commit) == 40
+
+    zh_file.write_text("def 计算总量(x: int) -> int:\n    return x + 999\n", encoding="utf-8")
+    scan1 = scan_workspace(repo)
+
+    recorded_cmds: list[list[str]] = []
+    real_run = snapshot_mod.subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        recorded_cmds.append(list(cmd))
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot_mod.subprocess, "run", _spy_run)
+
+    overlay = compute_module_diff_overlay(plan, scan1, snap, plan.shards[0].module_id, ContextConfig())
+    assert overlay.diff_engine == "git"
+    assert "模块/中文计算.py" in overlay.modified_files
+    assert "+    return x + 999" in overlay.layer4_text
+
+    assert recorded_cmds
+    diff_cmd = recorded_cmds[0]
+    assert diff_cmd[0] == "git"
+    joined = " ".join(diff_cmd)
+    for expected in (
+        "-c core.fsmonitor=false",
+        "-c core.quotepath=false",
+        "-c diff.external=",
+        "-c diff.noprefix=false",
+        "-c diff.mnemonicPrefix=false",
+        "--literal-pathspecs",
+        "--no-ext-diff",
+        "--no-textconv",
+    ):
+        assert expected in joined, f"Missing safe git flag {expected!r} in {diff_cmd}"
+
+    # Verify batching respects both max_paths=80 and max_chars=12_000
+    many_paths = [f"dir/file_{i:03d}.py" for i in range(185)]
+    batches = snapshot_mod._batch_rel_paths(many_paths)
+    assert len(batches) == 3
+    assert [len(b) for b in batches] == [80, 80, 25]
+
+    long_paths = [f"{'a' * 200}/file_{i:03d}.py" for i in range(80)]
+    char_batches = snapshot_mod._batch_rel_paths(long_paths)
+    assert len(char_batches) >= 2
+    assert all(sum(len(p) + 3 for p in b) <= 12_000 for b in char_batches)
+
+
+def test_h5_secret_bearing_file_skips_raw_git_diff(tmp_path: Path, monkeypatch) -> None:
+    from codescope import snapshot as snapshot_mod
+
+    repo = tmp_path / "h5_git_repo"
+    data_dir = tmp_path / "h5_data"
+    (repo / "app").mkdir(parents=True)
+
+    normal_file = repo / "app" / "normal.py"
+    normal_file.write_text("def normal_fn():\n    return 1\n", encoding="utf-8")
+
+    pem_file = repo / "app" / "pem_holder.py"
+    pem_lines = [
+        'PEM_KEY = """',
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC1111111111111",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC2222222222222",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC3333333333333",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC4444444444444",
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC5555555555555",
+        "-----END RSA PRIVATE KEY-----",
+        '"""',
+        "def helper():",
+        "    return 'v1'",
+        "",
+    ]
+    pem_file.write_text("\n".join(pem_lines), encoding="utf-8")
+
+    partial_pem = repo / "app" / "partial_pem.py"
+    partial_pem.write_text(
+        'HEADER = "-----BEGIN PRIVATE KEY-----"\nVAL = 1\n',
+        encoding="utf-8",
+    )
+    _init_git_repo(repo)
+
+    plan, _, _ = ensure_shard_plan(repo, ShardingConfig(), data_dir=data_dir)
+    snap = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap is not None and len(snap.baseline_git_commit) == 40
+    assert "[REDACTED_SECRET]" in snap.files["app/pem_holder.py"].content
+
+    # Modify all three files
+    normal_file.write_text("def normal_fn():\n    return 2\n", encoding="utf-8")
+    pem_file.write_text(
+        "\n".join(pem_lines).replace("return 'v1'", "return 'v2'"),
+        encoding="utf-8",
+    )
+    partial_pem.write_text(
+        'HEADER = "-----BEGIN PRIVATE KEY-----"\nVAL = 2\n',
+        encoding="utf-8",
+    )
+
+    git_diff_paths_seen: list[list[str]] = []
+    real_git_diff = snapshot_mod._git_diff_for_files
+
+    def _spy_git_diff(workspace_root, baseline_commit, rel_paths, context_cfg):
+        git_diff_paths_seen.append(list(rel_paths))
+        return real_git_diff(workspace_root, baseline_commit, rel_paths, context_cfg)
+
+    monkeypatch.setattr(snapshot_mod, "_git_diff_for_files", _spy_git_diff)
+
+    scan1 = scan_workspace(repo)
+    overlay = compute_module_diff_overlay(plan, scan1, snap, plan.shards[0].module_id, ContextConfig())
+
+    assert git_diff_paths_seen == [["app/normal.py"]]
+    assert overlay.diff_engine == "mixed"
+    assert "oIBAQC1111111111111" not in overlay.layer4_text
+    assert "oIBAQC5555555555555" not in overlay.layer4_text
+    assert "+    return 'v2'" in overlay.layer4_text
+    assert "+VAL = 2" in overlay.layer4_text
+
+
+def test_h10_auto_rebase_preserves_module_ids_globs_and_snapshot_first_write_order(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from codescope import snapshot as snapshot_mod
+
+    repo = tmp_path / "h10_rebase_repo"
+    data_dir = tmp_path / "h10_data"
+    (repo / "core" / "sub_a").mkdir(parents=True)
+    (repo / "core" / "sub_b").mkdir(parents=True)
+    (repo / "core" / "sub_a" / "a.py").write_text("def a(): return 1\n", encoding="utf-8")
+    (repo / "core" / "sub_b" / "b.py").write_text("def b(): return 2\n", encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        sharding=ShardingConfig(target_tokens=300, max_tokens=500, shared_base_max_tokens=200),
+        context=ContextConfig(
+            update_mode="diff_overlay",
+            auto_rebase_enabled=True,
+            auto_rebase_max_tokens=80,
+            auto_rebase_max_ratio=0.10,
+        ),
+    )
+    plan, _, _ = ensure_shard_plan(repo, cfg.sharding, data_dir=data_dir)
+    assert len(plan.shards) == 1
+    orig_id = plan.shards[0].module_id
+    orig_globs = list(plan.shards[0].globs)
+    orig_dirs = list(plan.shards[0].dirs)
+    plan.shards[0].summary = "稳定模块摘要"
+    from codescope.sharder import save_shard_plan as _save_plan
+
+    _save_plan(plan, data_dir=data_dir)
+
+    # Grow both subdirs WAY past target_tokens=300 / max_tokens=500 (full bin-pack would split/rename!)
+    (repo / "core" / "sub_a" / "a.py").write_text(
+        "\n".join(f"def sub_a_fn_{i}(v): return v + {i}" for i in range(120)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "core" / "sub_b" / "b.py").write_text(
+        "\n".join(f"def sub_b_fn_{i}(v): return v + {i}" for i in range(120)) + "\n",
+        encoding="utf-8",
+    )
+
+    write_order: list[str] = []
+    real_save_snap = snapshot_mod.save_baseline_snapshot
+    real_save_plan = snapshot_mod.save_shard_plan
+
+    def _spy_save_snap(*args, **kwargs):
+        write_order.append("snapshot")
+        return real_save_snap(*args, **kwargs)
+
+    def _spy_save_plan(*args, **kwargs):
+        write_order.append("shards")
+        return real_save_plan(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_mod, "save_baseline_snapshot", _spy_save_snap)
+    monkeypatch.setattr(snapshot_mod, "save_shard_plan", _spy_save_plan)
+
+    scan1 = scan_workspace(repo)
+    new_plan, new_snap, rebased, _ = prepare_workspace_context(
+        repo,
+        plan,
+        scan1,
+        cfg,
+        data_dir=data_dir,
+        module_ids=[orig_id],
+        allow_auto_rebase=True,
+    )
+    assert rebased is True
+    assert new_snap is not None
+    assert [s.module_id for s in new_plan.shards] == [orig_id]
+    assert new_plan.shards[0].globs == orig_globs
+    assert new_plan.shards[0].dirs == orig_dirs
+    assert new_plan.shards[0].summary == "稳定模块摘要"
+    assert new_plan.baseline_mtime_ns > plan.baseline_mtime_ns
+    assert new_plan.shards[0].baseline_tokens > plan.shards[0].baseline_tokens
+    assert write_order == ["snapshot", "shards"]
+
+
+def test_h14_func_header_regex_linear_on_4000_space_line() -> None:
+    import time
+
+    from codescope.snapshot import _FUNC_HEADER_RE, _find_enclosing_function_bounds
+
+    hostile_lines = [
+        " " * 4000,
+        " " * 4000 + "x",
+        "public " * 500 + "SomeReturnType someMethod",
+    ]
+    t0 = time.perf_counter()
+    for line in hostile_lines:
+        assert _FUNC_HEADER_RE.match(line) is None
+
+    lines = [" " * 4000 + "\n", "def safe_fn():\n", "    return 1\n"]
+    start, end = _find_enclosing_function_bounds(lines, 1, 2)
+    elapsed = time.perf_counter() - t0
+
+    assert (start, end) == (1, 3)
+    assert elapsed < 0.05, f"Regex / bounds scan took too long: {elapsed:.4f}s"
+    assert _FUNC_HEADER_RE.match("    public static async Task<int> RunAsync(string arg)") is not None
+
