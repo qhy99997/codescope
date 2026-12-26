@@ -38,8 +38,9 @@ from typing import Any
 import httpx
 
 from codescope import get_plugin_root
+from codescope.agy_backend import AgyWorkerPool
 from codescope.config import CodeScopeConfig, ContextConfig, ShardingConfig, load_config
-from codescope.llm_client import _chat_completions_url, _post_completion, extract_usage
+from codescope.llm_client import _chat_completions_url, _post_completion, extract_usage, is_backend_configured
 from codescope.prompt_builder import assemble_module_prompt, get_git_dirty_files
 from codescope.scanner import scan_workspace
 from codescope.sharder import ensure_shard_plan
@@ -360,118 +361,141 @@ async def run_mode(
 
         url = _chat_completions_url(api_cfg.api.base_url)
         headers = {"Authorization": f"Bearer {api_cfg.api.api_key}", "Content-Type": "application/json"}
+        use_agy = api_cfg.api.provider == "agy_cli"
+        agy_pool = AgyWorkerPool() if use_agy else None
         results: list[BlindCallResult] = []
         current_wave = 0
 
-        async with httpx.AsyncClient(timeout=api_cfg.api.timeout_seconds) as client:
-            for q in QUESTIONS:
-                if q["wave"] != current_wave:
-                    current_wave = q["wave"]
-                    sha = wave1_sha if current_wave == 1 else wave2_sha
-                    changed = _checkout_wave_as_working_tree(repo, sha, plan.baseline_mtime_ns, current_wave * 100)
-                    print(f"    [Wave {current_wave} -> {sha[:7]}] working-tree files touched: {len(changed)}", flush=True)
+        try:
+            async with httpx.AsyncClient(timeout=api_cfg.api.timeout_seconds) as client:
+                for q in QUESTIONS:
+                    if q["wave"] != current_wave:
+                        current_wave = q["wave"]
+                        sha = wave1_sha if current_wave == 1 else wave2_sha
+                        changed = _checkout_wave_as_working_tree(repo, sha, plan.baseline_mtime_ns, current_wave * 100)
+                        print(f"    [Wave {current_wave} -> {sha[:7]}] working-tree files touched: {len(changed)}", flush=True)
 
-                scan_now = scan_workspace(
-                    repo,
-                    ignore_globs=HONO_IGNORE_GLOBS,
-                    known_files=snapshot_known_files(snap) if snap is not None else None,
-                )
-                dirty = None if snap is not None else get_git_dirty_files(repo)
-                assembled = assemble_module_prompt(
-                    plan,
-                    scan_now,
-                    target_mod,
-                    q["question"],
-                    dirty_files=dirty,
-                    max_tokens=360_000,
-                    context_cfg=ctx_cfg,
-                    snapshot=snap,
-                )
-                # Ensure B_diff_W and B_diff_U5 have distinct system prompts so upstream KV cache keys stay isolated
-                msgs = [dict(m) for m in assembled.messages]
-                if mode_id == "B_diff_U5":
-                    msgs[0]["content"] += "\n[Diff Format: unified -U5]"
-                elif mode_id == "B_diff_W":
-                    msgs[0]["content"] += "\n[Diff Format: function-context -W with -U5 cap]"
+                    scan_now = scan_workspace(
+                        repo,
+                        ignore_globs=HONO_IGNORE_GLOBS,
+                        known_files=snapshot_known_files(snap) if snap is not None else None,
+                    )
+                    dirty = None if snap is not None else get_git_dirty_files(repo)
+                    assembled = assemble_module_prompt(
+                        plan,
+                        scan_now,
+                        target_mod,
+                        q["question"],
+                        dirty_files=dirty,
+                        max_tokens=360_000,
+                        context_cfg=ctx_cfg,
+                        snapshot=snap,
+                    )
+                    # Ensure B_diff_W and B_diff_U5 have distinct system prompts so upstream KV cache keys stay isolated
+                    msgs = [dict(m) for m in assembled.messages]
+                    if mode_id == "B_diff_U5":
+                        msgs[0]["content"] += "\n[Diff Format: unified -U5]"
+                    elif mode_id == "B_diff_W":
+                        msgs[0]["content"] += "\n[Diff Format: function-context -W with -U5 cap]"
 
-                if dry_run:
+                    if dry_run:
+                        print(
+                            f"  [DRY {mode_id:10s}] {q['id']:22s} cold={assembled.cold_tokens:7,d} sh={assembled.shared_base_tokens:5,d} "
+                            f"L4={assembled.hot_tokens:6,d} total={assembled.total_prompt_tokens_est:7,d} "
+                            f"eng={assembled.diff_engine:8s} fallbacks={len(assembled.diff_fallback_files)} ({assembled.diff_fallback_files[:3]})",
+                            flush=True,
+                        )
+                        results.append(
+                            BlindCallResult(
+                                mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=True, score=1.0,
+                                details={"dry_run": True}, cold_tokens_est=assembled.cold_tokens,
+                                shared_tokens_est=assembled.shared_base_tokens, layer4_tokens_est=assembled.hot_tokens,
+                                total_tokens_est=assembled.total_prompt_tokens_est, diff_engine=assembled.diff_engine,
+                                fallback_count=len(assembled.diff_fallback_files), prompt_tokens=0, cached_tokens=0,
+                                uncached_tokens=0, cache_hit_rate=0.0, completion_tokens=0,
+                                assemble_ms=round(assembled.assemble_ms, 1), llm_ms=0.0, estimated_cost=0.0,
+                                currency=api_cfg.pricing.currency,
+                            )
+                        )
+                        continue
+
                     print(
-                        f"  [DRY {mode_id:10s}] {q['id']:22s} cold={assembled.cold_tokens:7,d} sh={assembled.shared_base_tokens:5,d} "
-                        f"L4={assembled.hot_tokens:6,d} total={assembled.total_prompt_tokens_est:7,d} "
-                        f"eng={assembled.diff_engine:8s} fallbacks={len(assembled.diff_fallback_files)} ({assembled.diff_fallback_files[:3]})",
+                        f"  -> [{mode_id:10s}] {q['id']:22s} est={assembled.total_prompt_tokens_est:7,d} "
+                        f"L4={assembled.hot_tokens:6,d} fallbacks={len(assembled.diff_fallback_files)} ...",
                         flush=True,
                     )
-                    results.append(
-                        BlindCallResult(
-                            mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=True, score=1.0,
-                            details={"dry_run": True}, cold_tokens_est=assembled.cold_tokens,
+
+                    try:
+                        if use_agy:
+                            assert agy_pool is not None
+                            agy_res = await agy_pool.run_module_turn(
+                                workspace_root=repo,
+                                module_id=target_mod,
+                                assembled=assembled,
+                                prompt_question=q["question"],
+                                config=api_cfg,
+                                data_dir=data_dir,
+                                keep_warm=True,
+                            )
+                            if not agy_res.ok:
+                                raise RuntimeError(agy_res.error_message or "agy_cli error")
+                            pt, ct, ot = agy_res.prompt_tokens, agy_res.cached_tokens, agy_res.completion_tokens
+                            llm_ms = agy_res.llm_ms
+                            ans_text = agy_res.text
+                        else:
+                            body: dict[str, Any] = {
+                                "model": api_cfg.api.model,
+                                "messages": msgs,
+                                "temperature": 0.0,
+                            }
+                            if api_cfg.api.max_output_tokens > 0:
+                                body["max_tokens"] = api_cfg.api.max_output_tokens
+                            resp, llm_ms = await _post_completion(
+                                client, url, headers, body, max_retries=4, retry_base_seconds=10.0
+                            )
+                            if resp.status_code >= 400:
+                                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                            payload = resp.json()
+                            pt, ct, ot = extract_usage(payload)
+                            ans_text = str((((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
+                        hit_rate, est_cost, _ = compute_cost_metrics(pt, ct, ot, api_cfg.pricing)
+                        score, details = grade_real_pr_answer(q["id"], ans_text)
+                        res = BlindCallResult(
+                            mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=True, score=score,
+                            details=details, cold_tokens_est=assembled.cold_tokens,
+                            shared_tokens_est=assembled.shared_base_tokens, layer4_tokens_est=assembled.hot_tokens,
+                            total_tokens_est=assembled.total_prompt_tokens_est, diff_engine=assembled.diff_engine,
+                            fallback_count=len(assembled.diff_fallback_files), prompt_tokens=pt, cached_tokens=ct,
+                            uncached_tokens=max(0, pt - ct), cache_hit_rate=round(hit_rate, 4), completion_tokens=ot,
+                            assemble_ms=round(assembled.assemble_ms, 1), llm_ms=round(llm_ms, 1),
+                            estimated_cost=round(est_cost, 6), currency=api_cfg.pricing.currency,
+                            answer_full=ans_text,
+                        )
+                        print(
+                            f"     {'PASS' if score >= 0.999 else 'PART' if score > 0 else 'FAIL'} "
+                            f"score={score*100:5.1f}% | prompt={pt:7,d} cached={ct:7,d} ({hit_rate*100:5.1f}%) "
+                            f"uncached={pt-ct:6,d} | llm={llm_ms/1000:4.1f}s | cost=¥{est_cost:.4f} | {details}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        res = BlindCallResult(
+                            mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=False, score=0.0,
+                            details={"error": str(exc)[:200]}, cold_tokens_est=assembled.cold_tokens,
                             shared_tokens_est=assembled.shared_base_tokens, layer4_tokens_est=assembled.hot_tokens,
                             total_tokens_est=assembled.total_prompt_tokens_est, diff_engine=assembled.diff_engine,
                             fallback_count=len(assembled.diff_fallback_files), prompt_tokens=0, cached_tokens=0,
                             uncached_tokens=0, cache_hit_rate=0.0, completion_tokens=0,
                             assemble_ms=round(assembled.assemble_ms, 1), llm_ms=0.0, estimated_cost=0.0,
-                            currency=api_cfg.pricing.currency,
+                            currency=api_cfg.pricing.currency, error_message=str(exc)[:300],
                         )
-                    )
-                    continue
+                        print(f"     ERROR: {exc}", flush=True)
 
-                print(
-                    f"  -> [{mode_id:10s}] {q['id']:22s} est={assembled.total_prompt_tokens_est:7,d} "
-                    f"L4={assembled.hot_tokens:6,d} fallbacks={len(assembled.diff_fallback_files)} ...",
-                    flush=True,
-                )
-                body: dict[str, Any] = {
-                    "model": api_cfg.api.model,
-                    "messages": msgs,
-                    "temperature": 0.0,
-                }
-                if api_cfg.api.max_output_tokens > 0:
-                    body["max_tokens"] = api_cfg.api.max_output_tokens
-
-                try:
-                    resp, llm_ms = await _post_completion(
-                        client, url, headers, body, max_retries=4, retry_base_seconds=10.0
-                    )
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-                    payload = resp.json()
-                    pt, ct, ot = extract_usage(payload)
-                    ans_text = str((((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or "")).strip()
-                    hit_rate, est_cost, _ = compute_cost_metrics(pt, ct, ot, api_cfg.pricing)
-                    score, details = grade_real_pr_answer(q["id"], ans_text)
-                    res = BlindCallResult(
-                        mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=True, score=score,
-                        details=details, cold_tokens_est=assembled.cold_tokens,
-                        shared_tokens_est=assembled.shared_base_tokens, layer4_tokens_est=assembled.hot_tokens,
-                        total_tokens_est=assembled.total_prompt_tokens_est, diff_engine=assembled.diff_engine,
-                        fallback_count=len(assembled.diff_fallback_files), prompt_tokens=pt, cached_tokens=ct,
-                        uncached_tokens=max(0, pt - ct), cache_hit_rate=round(hit_rate, 4), completion_tokens=ot,
-                        assemble_ms=round(assembled.assemble_ms, 1), llm_ms=round(llm_ms, 1),
-                        estimated_cost=round(est_cost, 6), currency=api_cfg.pricing.currency,
-                        answer_full=ans_text,
-                    )
-                    print(
-                        f"     {'PASS' if score >= 0.999 else 'PART' if score > 0 else 'FAIL'} "
-                        f"score={score*100:5.1f}% | prompt={pt:7,d} cached={ct:7,d} ({hit_rate*100:5.1f}%) "
-                        f"uncached={pt-ct:6,d} | llm={llm_ms/1000:4.1f}s | cost=¥{est_cost:.4f} | {details}",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    res = BlindCallResult(
-                        mode=mode_id, qid=q["id"], wave=q["wave"], is_warmup=q["is_warmup"], ok=False, score=0.0,
-                        details={"error": str(exc)[:200]}, cold_tokens_est=assembled.cold_tokens,
-                        shared_tokens_est=assembled.shared_base_tokens, layer4_tokens_est=assembled.hot_tokens,
-                        total_tokens_est=assembled.total_prompt_tokens_est, diff_engine=assembled.diff_engine,
-                        fallback_count=len(assembled.diff_fallback_files), prompt_tokens=0, cached_tokens=0,
-                        uncached_tokens=0, cache_hit_rate=0.0, completion_tokens=0,
-                        assemble_ms=round(assembled.assemble_ms, 1), llm_ms=0.0, estimated_cost=0.0,
-                        currency=api_cfg.pricing.currency, error_message=str(exc)[:300],
-                    )
-                    print(f"     ERROR: {exc}", flush=True)
-
-                results.append(res)
-                if cooldown > 0:
-                    await asyncio.sleep(cooldown)
+                    results.append(res)
+                    if cooldown > 0:
+                        await asyncio.sleep(cooldown)
+        finally:
+            if agy_pool is not None:
+                await agy_pool.close_current_loop_workers()
 
         return results
 
@@ -481,16 +505,26 @@ async def main_async(args: argparse.Namespace) -> int:
     cfg = load_config(apply_env=True)
     if args.model:
         cfg.api.model = args.model
-    if not args.dry_run and not cfg.api.api_key:
-        print("ERROR: API key missing.", file=sys.stderr)
+    if not args.dry_run and not is_backend_configured(cfg):
+        print("ERROR: Backend not configured (missing API key or agy CLI).", file=sys.stderr)
         return 2
 
+    selected_mode_ids = (
+        {m.strip() for m in args.modes.split(",") if m.strip()}
+        if args.modes
+        else {m[0] for m in MODES}
+    )
+    active_modes = tuple(m for m in MODES if m[0] in selected_mode_ids)
+
     print("=" * 88)
-    print(f"Zero-Bias Real-PR Blind Bench (Hono v5.0.6, 0c906aa..HEAD, 27 real files) | model={cfg.api.model}")
+    print(
+        f"Zero-Bias Real-PR Blind Bench (Hono v5.0.6, 0c906aa..HEAD, 27 real files) | "
+        f"provider={cfg.api.provider} model={cfg.api.model}"
+    )
     print("=" * 88, flush=True)
 
     all_results: list[BlindCallResult] = []
-    for mode_id, mode_label, ctx_cfg in MODES:
+    for mode_id, mode_label, ctx_cfg in active_modes:
         print(f"\n>>> {mode_label}", flush=True)
         recs = await run_mode(
             mode_id=mode_id,
@@ -516,7 +550,7 @@ async def main_async(args: argparse.Namespace) -> int:
         "# CodeScope 零盐值真实开源 PR 盲测报告（Hono v5.0.6 · 2026-12-26）",
         "",
         f"- **测试时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"- **模型**：`{cfg.api.model}` | **纯上下文** `enable_rg=False` | **测试文件已全部排除**",
+        f"- **模型**：`{cfg.api.model}`（后端：`{cfg.api.provider}`） | **纯上下文** `enable_rg=False` | **测试文件已全部排除**",
         f"- **真实提交区间**：`{BASE_COMMIT}` → `{WAVE1_COMMIT}` (+20 commits) → `{WAVE2_COMMIT}` (+40 commits, 27 个真实修改文件)",
         "",
         "## 一、三组策略总览（6 道真实 PR 行为题，不含首次预热）",
@@ -524,7 +558,7 @@ async def main_async(args: argparse.Namespace) -> int:
         "| 策略 | 综合准确率 | Q1 | Q3 | Q2 | Q4 | Q5 | Q6 | 迭代缓存命中率 | 累计未命中 Tokens | Wave2 L4 估算 | 平均耗时 | 迭代总费 (含预热) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for mode_id, mode_label, _ in MODES:
+    for mode_id, mode_label, _ in active_modes:
         recs = [r for r in all_results if r.mode == mode_id]
         ev = [r for r in recs if not r.is_warmup]
         avg_sc = sum(r.score for r in ev) / max(1, len(ev))
@@ -549,7 +583,7 @@ async def main_async(args: argparse.Namespace) -> int:
         )
 
     lines.extend(["", "## 二、逐题明细", ""])
-    for mode_id, mode_label, _ in MODES:
+    for mode_id, mode_label, _ in active_modes:
         lines.append(f"### {mode_label}")
         lines.append("")
         lines.append("| 题目 | 得分 | Prompt | Cached | 未命中 | 命中率 | L4 估算 | 降级文件数 | 耗时 | 费用 | 详情 |")
@@ -578,6 +612,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo-dir", required=True)
     parser.add_argument("--model", default=None)
     parser.add_argument("--cooldown", type=float, default=6.0)
+    parser.add_argument("--modes", default=None, help="Comma-separated mode IDs (default: all)")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 

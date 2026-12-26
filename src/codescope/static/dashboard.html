@@ -1151,6 +1151,27 @@
           <div class="settings-group">
             <div class="setting-row">
               <div class="setting-label">
+                <strong>模型后端</strong>
+                <span class="muted">切换外部 OpenAI 兼容接口或本机 Antigravity 内置模型（免 API Key）</span>
+              </div>
+              <div class="setting-control" style="max-width:340px;">
+                <select id="cfg-provider">
+                  <option value="openai">OpenAI 兼容 API</option>
+                  <option value="agy_cli">Antigravity 内置模型 (agy CLI)</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row agy-only" id="row-agy-preset" style="display:none;">
+              <div class="setting-label">
+                <strong>Antigravity 快捷配置 <span id="cfg-agy-badge" class="pill pill-muted" style="margin-left:6px;">检测中</span></strong>
+                <span class="muted" id="cfg-agy-path-hint">共享本机 Antigravity 登录态与内置模型额度</span>
+              </div>
+              <div class="chip-row">
+                <span class="chip" id="btn-apply-agy-preset">应用推荐（gemini-helium-medium · 30m 自适应保活）</span>
+              </div>
+            </div>
+            <div class="setting-row openai-only">
+              <div class="setting-label">
                 <strong>Base URL</strong>
                 <span class="muted">OpenAI 兼容接口地址</span>
               </div>
@@ -1158,7 +1179,7 @@
                 <input type="text" id="cfg-base-url" placeholder="https://api.deepseek.com/v1" />
               </div>
             </div>
-            <div class="setting-row">
+            <div class="setting-row openai-only">
               <div class="setting-label">
                 <strong>API Key <span id="cfg-key-badge" class="pill pill-muted" style="margin-left:6px;">未配置</span></strong>
                 <span class="muted">留空保持原密钥 · <label style="cursor:pointer;"><input type="checkbox" id="cfg-clear-key" /> 清除</label></span>
@@ -1167,10 +1188,20 @@
                 <input type="password" id="cfg-api-key" autocomplete="off" placeholder="留空保持当前密钥" />
               </div>
             </div>
+            <div class="setting-row agy-only" style="display:none;">
+              <div class="setting-label">
+                <strong>自定义专家 Agent / agy 路径</strong>
+                <span class="muted">默认 codescope-expert（纯上下文零工具） · 路径留空自动探测</span>
+              </div>
+              <div class="setting-control">
+                <input type="text" id="cfg-agy-agent" placeholder="codescope-expert" style="max-width:170px;" />
+                <input type="text" id="cfg-agy-bin" placeholder="留空自动探测 agy" />
+              </div>
+            </div>
             <div class="setting-row">
               <div class="setting-label">
                 <strong>模型名称</strong>
-                <span class="muted" id="ping-result">支持自动从 /models 拉取列表</span>
+                <span class="muted" id="ping-result">支持自动从 /models 或 agy models 拉取列表</span>
               </div>
               <div class="setting-control">
                 <input type="text" id="cfg-model" placeholder="deepseek-chat" />
@@ -1301,7 +1332,7 @@
             <div class="disc-body" style="padding:0;">
               <div class="setting-row">
                 <div class="setting-label"><strong>初始探测间隔（分钟）</strong><span class="muted">首次闲置满此时间发送保活探针（默认 30）</span></div>
-                <div class="setting-control" style="max-width:140px;"><input type="number" id="cfg-ka-init" min="5" max="180" step="1" /></div>
+                <div class="setting-control" style="max-width:140px;"><input type="number" id="cfg-ka-init" min="1" max="180" step="1" /></div>
               </div>
               <div class="setting-row">
                 <div class="setting-label"><strong>向上步进 / 向下步退（分钟）</strong><span class="muted">命中时 +10m 上探，失效时 -5m 单点下探</span></div>
@@ -1366,6 +1397,14 @@
                   <input type="number" id="cfg-max-retries" min="0" max="6" step="1" />
                   <span class="muted">/</span>
                   <input type="number" id="cfg-retry-base" min="0.5" max="60" step="0.5" />
+                </div>
+              </div>
+              <div class="setting-row agy-only" style="display:none;">
+                <div class="setting-label"><strong>agy 单会话最大轮数 / 闲置回收（秒）</strong><span class="muted">达轮数上限自动轮换新会话防历史膨胀，闲置超时关闭常驻子进程</span></div>
+                <div class="setting-control" style="max-width:240px;">
+                  <input type="number" id="cfg-agy-max-turns" min="1" max="100" step="1" />
+                  <span class="muted">/</span>
+                  <input type="number" id="cfg-agy-idle-close" min="30" max="14400" step="60" />
                 </div>
               </div>
             </div>
@@ -2212,8 +2251,28 @@
       return !bad;
     }
 
+    function syncProviderFields() {
+      const isAgy = document.getElementById('cfg-provider').value === 'agy_cli';
+      document.querySelectorAll('.openai-only').forEach(el => { el.style.display = isAgy ? 'none' : ''; });
+      document.querySelectorAll('.agy-only').forEach(el => { el.style.display = isAgy ? '' : 'none'; });
+      document.getElementById('cfg-model').placeholder = isAgy ? 'gemini-helium-medium' : 'deepseek-chat';
+      const agyInfo = state.data?.server?.agy_cli;
+      const ab = document.getElementById('cfg-agy-badge');
+      const ah = document.getElementById('cfg-agy-path-hint');
+      if (ab && agyInfo) {
+        if (agyInfo.available) {
+          ab.textContent = 'CLI 已就绪'; ab.className = 'pill pill-green';
+          ah.textContent = agyInfo.path || '已自动探测到 agy';
+        } else {
+          ab.textContent = '未检测到 agy'; ab.className = 'pill pill-orange';
+          ah.textContent = '请先安装 Antigravity CLI 或手动填写 agy 路径';
+        }
+      }
+    }
+
     function populateSettings(cfg, ka) {
       if (!cfg) return;
+      document.getElementById('cfg-provider').value = cfg.api?.provider || 'openai';
       document.getElementById('cfg-base-url').value = cfg.api?.base_url || '';
       document.getElementById('cfg-api-key').value = '';
       document.getElementById('cfg-clear-key').checked = false;
@@ -2221,6 +2280,10 @@
       if (cfg.api?.api_key_configured) {
         kb.textContent = cfg.api.api_key_masked; kb.className = 'pill pill-green';
       } else { kb.textContent = '未配置'; kb.className = 'pill pill-orange'; }
+      document.getElementById('cfg-agy-agent').value = cfg.api?.agy_agent || 'codescope-expert';
+      document.getElementById('cfg-agy-bin').value = cfg.api?.agy_bin || '';
+      document.getElementById('cfg-agy-max-turns').value = cfg.api?.agy_max_session_turns ?? 12;
+      document.getElementById('cfg-agy-idle-close').value = cfg.api?.agy_idle_close_seconds ?? 2400;
       document.getElementById('cfg-model').value = cfg.api?.model || '';
       document.getElementById('cfg-timeout').value = cfg.api?.timeout_seconds ?? 180;
       document.getElementById('cfg-temp').value = cfg.api?.temperature ?? 0.1;
@@ -2269,9 +2332,42 @@
       document.getElementById('cfg-dash-host').value = cfg.dashboard?.host || '127.0.0.1';
       document.getElementById('cfg-dash-port').value = cfg.dashboard?.port ?? 18765;
 
+      syncProviderFields();
       updateSettingsSummaries();
       setDirty(false);
     }
+
+    document.getElementById('cfg-provider').addEventListener('change', () => {
+      syncProviderFields();
+      const isAgy = document.getElementById('cfg-provider').value === 'agy_cli';
+      const mEl = document.getElementById('cfg-model');
+      if (isAgy && (!mEl.value.trim() || mEl.value.trim() === 'deepseek-chat')) {
+        mEl.value = 'gemini-helium-medium';
+      }
+      document.getElementById('model-picker').classList.remove('open');
+    });
+
+    document.getElementById('btn-apply-agy-preset').addEventListener('click', () => {
+      document.getElementById('cfg-provider').value = 'agy_cli';
+      document.getElementById('cfg-model').value = 'gemini-helium-medium';
+      document.getElementById('cfg-agy-agent').value = 'codescope-expert';
+      document.getElementById('cfg-agy-idle-close').value = 2400;
+      document.getElementById('cfg-concurrency').value = 4;
+      document.getElementById('cfg-enable-rg').checked = false;
+      document.getElementById('cfg-ka-enabled').checked = true;
+      document.getElementById('cfg-ka-init').value = 30;
+      document.getElementById('cfg-ka-up').value = 10;
+      document.getElementById('cfg-ka-down').value = 5;
+      document.getElementById('cfg-ka-min').value = 5;
+      document.getElementById('cfg-ka-max').value = 120;
+      document.getElementById('cfg-ka-max-ref').value = 3;
+      document.getElementById('cfg-ka-exp-sleep').value = 120;
+      document.getElementById('cfg-ka-global-sleep').value = 120;
+      syncProviderFields();
+      updateSettingsSummaries();
+      setDirty(true);
+      toast('已套用 Antigravity 推荐配置（点击保存生效）');
+    });
 
     document.querySelectorAll('#tab-settings input, #tab-settings select').forEach(i => {
       i.addEventListener('input', () => { updateSettingsSummaries(); setDirty(true); });
@@ -2295,13 +2391,18 @@
       try {
         const resp = await fetch('/api/models', {
           method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({ base_url: document.getElementById('cfg-base-url').value.trim(), api_key: document.getElementById('cfg-api-key').value.trim() }),
+          body: JSON.stringify({
+            provider: document.getElementById('cfg-provider').value,
+            base_url: document.getElementById('cfg-base-url').value.trim(),
+            api_key: document.getElementById('cfg-api-key').value.trim(),
+            agy_bin: document.getElementById('cfg-agy-bin').value.trim(),
+          }),
         });
         const d = await resp.json();
         if (!d.ok) throw new Error(d.error || '失败');
         pk.innerHTML = (d.models || []).map(m => `
           <div class="model-opt" data-id="${esc(m.id)}">
-            <span class="mono" style="font-weight:600;">${esc(m.id)}</span>
+            <span class="mono" style="font-weight:600;">${esc(m.id)}${m.name ? ` <span class="muted" style="font-weight:400;">(${esc(m.name)})</span>` : ''}</span>
             <span class="row">${m.context_length ? `<span class="pill pill-muted">${fmtCompact(m.context_length)}</span>` : ''}${m.status ? `<span class="pill ${m.status === 'active' ? 'pill-green' : 'pill-orange'}">${esc(m.status)}</span>` : ''}</span>
           </div>
         `).join('') || '<div class="muted" style="padding:12px 18px;">无返回模型</div>';
@@ -2320,10 +2421,15 @@
       if (!updateSettingsSummaries()) return toast('Max Tokens 不能小于 Target Tokens');
       const body = {
         api: {
+          provider: document.getElementById('cfg-provider').value,
           base_url: document.getElementById('cfg-base-url').value.trim(),
           api_key: document.getElementById('cfg-api-key').value.trim(),
           clear_api_key: document.getElementById('cfg-clear-key').checked,
           model: document.getElementById('cfg-model').value.trim(),
+          agy_bin: document.getElementById('cfg-agy-bin').value.trim(),
+          agy_agent: document.getElementById('cfg-agy-agent').value.trim() || 'codescope-expert',
+          agy_max_session_turns: Number(document.getElementById('cfg-agy-max-turns').value) || 12,
+          agy_idle_close_seconds: Number(document.getElementById('cfg-agy-idle-close').value) || 2400,
           timeout_seconds: Number(document.getElementById('cfg-timeout').value),
           temperature: Number(document.getElementById('cfg-temp').value),
           max_output_tokens: Number(document.getElementById('cfg-max-out').value),
@@ -2379,7 +2485,7 @@
       if (!d.ok) return toast(`保存失败: ${d.error}`);
       populateSettings(d.config, state.data?.keepalive);
       toast('配置已热保存');
-      fetchState();
+      await fetchState({ forceSettings: true });
     }
 
     async function runPing() {
@@ -2388,8 +2494,11 @@
       const resp = await fetch('/api/ping', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({
+          provider: document.getElementById('cfg-provider').value,
           base_url: document.getElementById('cfg-base-url').value.trim(),
           api_key: document.getElementById('cfg-api-key').value.trim(),
+          agy_bin: document.getElementById('cfg-agy-bin').value.trim(),
+          agy_agent: document.getElementById('cfg-agy-agent').value.trim(),
           model: document.getElementById('cfg-model').value.trim(),
         }),
       });
@@ -2508,8 +2617,11 @@
         document.getElementById('server-meta').textContent = `v${d.server.version}`;
         document.getElementById('rg-label').textContent = d.server.rg_engine;
         document.getElementById('cfg-path-hint').textContent = `${d.server.data_dir}/config.json`;
-        document.getElementById('model-label').textContent = d.config?.api?.model || '未配置模型';
-        document.getElementById('model-dot').className = d.config?.api?.api_key_configured ? 'dot' : 'dot warn';
+        const isAgyCfg = d.config?.api?.provider === 'agy_cli';
+        const modelText = d.config?.api?.model || '未配置模型';
+        document.getElementById('model-label').textContent = isAgyCfg ? `agy · ${modelText}` : modelText;
+        const ready = isAgyCfg ? Boolean(d.server?.agy_cli?.available) : Boolean(d.config?.api?.api_key_configured);
+        document.getElementById('model-dot').className = ready ? 'dot' : 'dot warn';
 
         const now = new Date(), pad = x => String(x).padStart(2, '0');
         document.getElementById('last-sync').textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
@@ -2529,6 +2641,8 @@
         if (!state.configLoaded || (forceSettings && !state.dirty)) {
           populateSettings(d.config, d.keepalive);
           state.configLoaded = true;
+        } else {
+          syncProviderFields();
         }
       } catch (e) {
         document.getElementById('server-meta').textContent = 'Offline';

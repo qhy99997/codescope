@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from codescope import __version__, get_data_dir
+from codescope.agy_backend import get_default_agy_pool, resolve_agy_binary
 from codescope.config import (
     CodeScopeConfig,
     get_masked_config,
@@ -27,6 +28,7 @@ from codescope.config import (
     mask_api_key,
     save_config,
     url_origin,
+    validate_agy_identifier,
     validate_http_url,
 )
 from codescope.grep_engine import grep_search as run_grep_search, resolve_rg_binary
@@ -34,6 +36,7 @@ from codescope.keepalive import KeepAliveManager
 from codescope.llm_client import (
     ask_module_async,
     generate_module_summaries_async,
+    is_backend_configured,
     list_models_async,
     ping_api_async,
 )
@@ -374,6 +377,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             all_workspaces = sorted(set(shard_workspaces) | set(telemetry.list_workspaces()))
             _, rg_engine = resolve_rg_binary()
             cfg_live = load_config(data_dir=self.server.data_dir, apply_env=True)
+            agy_path = resolve_agy_binary(cfg_live.api.agy_bin)
             keepalive_snap = KeepAliveManager(data_dir=self.server.data_dir).get_snapshot(cfg=cfg_live)
 
             self._send_json(
@@ -384,6 +388,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         "data_dir": str(self.server.data_dir),
                         "url": self.server.dashboard_url,
                         "rg_engine": rg_engine,
+                        "agy_cli": {
+                            "available": agy_path is not None,
+                            "path": agy_path or "",
+                        },
                     },
                     "config": get_masked_config(data_dir=self.server.data_dir, apply_env=True),
                     "summary": summary,
@@ -426,9 +434,30 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             api_override = body.get("api") if isinstance(body.get("api"), dict) else body
             new_key_supplied = False
             if isinstance(api_override, dict):
-                if api_override.get("base_url"):
+                if api_override.get("provider"):
+                    cand_prov = str(api_override["provider"]).strip().lower()
+                    if cand_prov in {"openai", "agy_cli"}:
+                        cfg.api.provider = cand_prov
+                if "agy_bin" in api_override:
+                    submitted_bin = str(api_override.get("agy_bin") or "").strip()
+                    if submitted_bin and submitted_bin != cfg.api.agy_bin:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "status_code": 0,
+                                "latency_ms": 0.0,
+                                "model": cfg.api.model,
+                                "reply": "",
+                                "error": "agy_bin changed; please save the validated path in Settings before testing.",
+                            },
+                            status=HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                if "agy_agent" in api_override and str(api_override.get("agy_agent") or "").strip():
                     try:
-                        cfg.api.base_url = validate_http_url(api_override["base_url"])
+                        cfg.api.agy_agent = validate_agy_identifier(
+                            api_override["agy_agent"], field_name="agy_agent", allow_empty=False
+                        )
                     except ValueError as exc:
                         self._send_json(
                             {"ok": False, "status_code": 0, "latency_ms": 0.0, "model": cfg.api.model, "reply": "", "error": str(exc)},
@@ -436,22 +465,49 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         )
                         return
                 if api_override.get("model"):
-                    cfg.api.model = str(api_override["model"]).strip()
-                submitted_key = str(api_override.get("api_key") or "").strip()
-                if (
-                    submitted_key
-                    and submitted_key != orig_masked
-                    and "..." not in submitted_key
-                    and "***" not in submitted_key
-                ):
-                    cfg.api.api_key = submitted_key
-                    new_key_supplied = True
+                    submitted_model = str(api_override["model"]).strip()
+                    if cfg.api.provider == "agy_cli":
+                        try:
+                            submitted_model = validate_agy_identifier(
+                                submitted_model, field_name="model", allow_empty=False
+                            )
+                        except ValueError as exc:
+                            self._send_json(
+                                {"ok": False, "status_code": 0, "latency_ms": 0.0, "model": cfg.api.model, "reply": "", "error": str(exc)},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                    cfg.api.model = submitted_model
+                if cfg.api.provider == "openai":
+                    if api_override.get("base_url"):
+                        try:
+                            cfg.api.base_url = validate_http_url(api_override["base_url"])
+                        except ValueError as exc:
+                            self._send_json(
+                                {"ok": False, "status_code": 0, "latency_ms": 0.0, "model": cfg.api.model, "reply": "", "error": str(exc)},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                    submitted_key = str(api_override.get("api_key") or "").strip()
+                    if (
+                        submitted_key
+                        and submitted_key != orig_masked
+                        and "..." not in submitted_key
+                        and "***" not in submitted_key
+                    ):
+                        cfg.api.api_key = submitted_key
+                        new_key_supplied = True
                 if api_override.get("timeout_seconds"):
                     try:
                         cfg.api.timeout_seconds = max(5.0, float(api_override["timeout_seconds"]))
                     except (TypeError, ValueError):
                         pass
-            if not new_key_supplied and cfg.api.api_key and url_origin(cfg.api.base_url) != orig_origin:
+            if (
+                cfg.api.provider == "openai"
+                and not new_key_supplied
+                and cfg.api.api_key
+                and url_origin(cfg.api.base_url) != orig_origin
+            ):
                 self._send_json(
                     {
                         "ok": False,
@@ -464,7 +520,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return
-            result = asyncio.run(ping_api_async(cfg, telemetry=self.server.telemetry))
+            result = asyncio.run(ping_api_async(cfg, telemetry=self.server.telemetry, data_dir=self.server.data_dir))
             self._send_json(result, status=HTTPStatus.OK)
             return
 
@@ -475,25 +531,49 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             api_override = body.get("api") if isinstance(body.get("api"), dict) else body
             new_key_supplied = False
             if isinstance(api_override, dict):
-                if api_override.get("base_url"):
-                    try:
-                        cfg.api.base_url = validate_http_url(api_override["base_url"])
-                    except ValueError as exc:
+                if api_override.get("provider"):
+                    cand_prov = str(api_override["provider"]).strip().lower()
+                    if cand_prov in {"openai", "agy_cli"}:
+                        cfg.api.provider = cand_prov
+                if "agy_bin" in api_override:
+                    submitted_bin = str(api_override.get("agy_bin") or "").strip()
+                    if submitted_bin and submitted_bin != cfg.api.agy_bin:
                         self._send_json(
-                            {"ok": False, "status_code": 0, "latency_ms": 0.0, "models": [], "error": str(exc)},
+                            {
+                                "ok": False,
+                                "status_code": 0,
+                                "latency_ms": 0.0,
+                                "models": [],
+                                "error": "agy_bin changed; please save the validated path in Settings before fetching models.",
+                            },
                             status=HTTPStatus.BAD_REQUEST,
                         )
                         return
-                submitted_key = str(api_override.get("api_key") or "").strip()
-                if (
-                    submitted_key
-                    and submitted_key != orig_masked
-                    and "..." not in submitted_key
-                    and "***" not in submitted_key
-                ):
-                    cfg.api.api_key = submitted_key
-                    new_key_supplied = True
-            if not new_key_supplied and cfg.api.api_key and url_origin(cfg.api.base_url) != orig_origin:
+                if cfg.api.provider == "openai":
+                    if api_override.get("base_url"):
+                        try:
+                            cfg.api.base_url = validate_http_url(api_override["base_url"])
+                        except ValueError as exc:
+                            self._send_json(
+                                {"ok": False, "status_code": 0, "latency_ms": 0.0, "models": [], "error": str(exc)},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                    submitted_key = str(api_override.get("api_key") or "").strip()
+                    if (
+                        submitted_key
+                        and submitted_key != orig_masked
+                        and "..." not in submitted_key
+                        and "***" not in submitted_key
+                    ):
+                        cfg.api.api_key = submitted_key
+                        new_key_supplied = True
+            if (
+                cfg.api.provider == "openai"
+                and not new_key_supplied
+                and cfg.api.api_key
+                and url_origin(cfg.api.base_url) != orig_origin
+            ):
                 self._send_json(
                     {
                         "ok": False,
@@ -528,9 +608,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 ignore_globs=cfg.scanner.ignore_globs,
             )
             summaries_updated = 0
-            if bool(body.get("generate_summaries", False)) and cfg.api.api_key:
+            if bool(body.get("generate_summaries", False)) and is_backend_configured(cfg):
                 summaries_updated = asyncio.run(
-                    generate_module_summaries_async(plan, scan, cfg, telemetry=self.server.telemetry)
+                    generate_module_summaries_async(
+                        plan, scan, cfg, telemetry=self.server.telemetry, data_dir=self.server.data_dir
+                    )
                 )
                 if summaries_updated:
                     save_shard_plan(plan, data_dir=self.server.data_dir)
@@ -624,10 +706,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                         dirty_files=dirty,
                         snapshot=snapshot,
                         auto_rebase_reason=rebase_reason,
+                        data_dir=self.server.data_dir,
+                        keep_warm=True,
                     )
                 )
             except KeyError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             if ans.ok:
                 KeepAliveManager(data_dir=self.server.data_dir).record_real_activity(
@@ -883,6 +970,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         sys.stderr.write("\n[codescope-dashboard] Shutting down...\n")
     finally:
+        get_default_agy_pool().kill_all_sync()
         manager.stop()
     return 0
 

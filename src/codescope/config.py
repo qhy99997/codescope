@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import tempfile
 import urllib.parse
 from dataclasses import asdict, dataclass, field
@@ -16,14 +17,26 @@ from codescope import get_data_dir, get_plugin_root
 _WORKSPACE_OVERRIDE_SECTIONS: frozenset[str] = frozenset({"sharding", "expert", "scanner", "context"})
 _ALLOWED_API_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _DEFAULT_API_BASE_URL = "https://api.deepseek.com/v1"
+_DEFAULT_OPENAI_MODEL = "deepseek-chat"
+_DEFAULT_AGY_MODEL = "gemini-helium-medium"
+_VALID_API_PROVIDERS: frozenset[str] = frozenset({"openai", "agy_cli"})
+_DEFAULT_AGY_AGENT = "codescope-expert"
+_AGY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_ALLOWED_AGY_BASENAMES: frozenset[str] = frozenset({"agy", "agy.exe"})
+_FORBIDDEN_AGY_EXTS: frozenset[str] = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js", ".jse", ".msc", ".hta", ".sh"})
 _VALID_UPDATE_MODES: frozenset[str] = frozenset({"diff_overlay", "cold_hot"})
 _VALID_DIFF_CONTEXT_MODES: frozenset[str] = frozenset({"function", "unified"})
 
 DEFAULT_CONFIG_DICT: dict[str, Any] = {
     "api": {
+        "provider": "openai",
         "base_url": "https://api.deepseek.com/v1",
         "api_key": "",
         "model": "deepseek-chat",
+        "agy_bin": "",
+        "agy_agent": "codescope-expert",
+        "agy_max_session_turns": 12,
+        "agy_idle_close_seconds": 2400,
         "timeout_seconds": 180,
         "temperature": 0.1,
         "max_output_tokens": 0,
@@ -83,9 +96,14 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 @dataclass
 class ApiConfig:
+    provider: str = "openai"  # openai | agy_cli
     base_url: str = "https://api.deepseek.com/v1"
     api_key: str = ""
     model: str = "deepseek-chat"
+    agy_bin: str = ""
+    agy_agent: str = "codescope-expert"
+    agy_max_session_turns: int = 12
+    agy_idle_close_seconds: int = 2400
     timeout_seconds: float = 180.0
     temperature: float = 0.1
     max_output_tokens: int = 0
@@ -232,6 +250,39 @@ def sanitize_ignore_globs(value: Any, *, max_items: int = 200, max_len: int = 25
     return cleaned
 
 
+def validate_agy_identifier(raw: Any, *, field_name: str, allow_empty: bool = False) -> str:
+    """Validate an agy CLI identifier (model, agent, conversation_id) against flag/shell injection."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        if allow_empty:
+            return ""
+        raise ValueError(f"{field_name} must not be empty.")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
+        raise ValueError(f"{field_name} contains invalid control characters.")
+    if not _AGY_IDENT_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid {field_name} {cleaned!r}: must start with alphanumeric and contain only [A-Za-z0-9._:@/-]."
+        )
+    return cleaned
+
+
+def validate_agy_bin_path(raw: Any) -> str:
+    """Validate optional custom `agy_bin` path (reject UNC/network paths, scripts, and non-agy binaries)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
+        raise ValueError("api.agy_bin contains invalid control characters.")
+    if cleaned.startswith(("\\\\", "//")):
+        raise ValueError("api.agy_bin must be a local path; UNC/network paths are not allowed.")
+    p = Path(cleaned)
+    if p.suffix.lower() in _FORBIDDEN_AGY_EXTS:
+        raise ValueError("api.agy_bin must point to a native agy executable, not a script wrapper.")
+    if p.name.lower() not in _ALLOWED_AGY_BASENAMES:
+        raise ValueError("api.agy_bin executable filename must be 'agy' or 'agy.exe'.")
+    return cleaned
+
+
 def validate_http_url(raw_url: Any) -> str:
     """Validate and normalize an HTTP(S) API base URL, raising ValueError if invalid."""
     cleaned = str(raw_url or "").strip().rstrip("/")
@@ -293,16 +344,45 @@ def normalize_config_dict(raw: dict[str, Any]) -> CodeScopeConfig:
     if host not in _LOOPBACK_HOSTS:
         host = "127.0.0.1"
 
+    provider = str(api_raw.get("provider", "openai")).strip().lower()
+    if provider not in _VALID_API_PROVIDERS:
+        provider = "openai"
+    try:
+        agy_bin = validate_agy_bin_path(api_raw.get("agy_bin", ""))
+    except ValueError:
+        agy_bin = ""
+    try:
+        agy_agent = validate_agy_identifier(
+            api_raw.get("agy_agent", _DEFAULT_AGY_AGENT) or _DEFAULT_AGY_AGENT,
+            field_name="agy_agent",
+            allow_empty=False,
+        )
+    except ValueError:
+        agy_agent = _DEFAULT_AGY_AGENT
+
     try:
         base_url = validate_http_url(api_raw.get("base_url", _DEFAULT_API_BASE_URL))
     except ValueError:
         base_url = _DEFAULT_API_BASE_URL
 
+    default_model = _DEFAULT_AGY_MODEL if provider == "agy_cli" else _DEFAULT_OPENAI_MODEL
+    model_val = str(api_raw.get("model", default_model)).strip() or default_model
+    if provider == "agy_cli":
+        try:
+            model_val = validate_agy_identifier(model_val, field_name="model", allow_empty=False)
+        except ValueError:
+            model_val = _DEFAULT_AGY_MODEL
+
     return CodeScopeConfig(
         api=ApiConfig(
+            provider=provider,
             base_url=base_url,
             api_key=str(api_raw.get("api_key", "")).strip(),
-            model=str(api_raw.get("model", "deepseek-chat")).strip() or "deepseek-chat",
+            model=model_val,
+            agy_bin=agy_bin,
+            agy_agent=agy_agent,
+            agy_max_session_turns=_coerce_int(api_raw.get("agy_max_session_turns"), 12, 1, 100),
+            agy_idle_close_seconds=_coerce_int(api_raw.get("agy_idle_close_seconds"), 2400, 30, 14400),
             timeout_seconds=_coerce_float(api_raw.get("timeout_seconds"), 180.0, 5.0, 600.0),
             temperature=_coerce_float(api_raw.get("temperature"), 0.1, 0.0, 2.0),
             max_output_tokens=_coerce_int(api_raw.get("max_output_tokens"), 0, 0, 262144),
@@ -453,15 +533,32 @@ def load_config(
                 pass
 
     if apply_env:
+        env_provider = os.environ.get("CODESCOPE_PROVIDER", "").strip().lower()
         env_key = os.environ.get("CODESCOPE_API_KEY", "").strip()
         env_url = os.environ.get("CODESCOPE_BASE_URL", "").strip()
         env_model = os.environ.get("CODESCOPE_MODEL", "").strip()
+        env_agy_bin = os.environ.get("CODESCOPE_AGY_BIN", "").strip()
+        env_agy_agent = os.environ.get("CODESCOPE_AGY_AGENT", "").strip()
+        if env_provider in _VALID_API_PROVIDERS:
+            prev_provider = str(raw.get("api", {}).get("provider", "openai")).strip().lower()
+            raw.setdefault("api", {})["provider"] = env_provider
+            if (
+                env_provider == "agy_cli"
+                and prev_provider != "agy_cli"
+                and not env_model
+                and str(raw.get("api", {}).get("model", "")).strip() in {"", _DEFAULT_OPENAI_MODEL}
+            ):
+                raw["api"]["model"] = _DEFAULT_AGY_MODEL
         if env_key:
             raw.setdefault("api", {})["api_key"] = env_key
         if env_url:
             raw.setdefault("api", {})["base_url"] = env_url
         if env_model:
             raw.setdefault("api", {})["model"] = env_model
+        if env_agy_bin:
+            raw.setdefault("api", {})["agy_bin"] = env_agy_bin
+        if env_agy_agent:
+            raw.setdefault("api", {})["agy_agent"] = env_agy_agent
 
     return normalize_config_dict(raw)
 
@@ -494,8 +591,35 @@ def save_config(
     sanitized_updates = copy.deepcopy(updates) if isinstance(updates, dict) else {}
     api_updates = sanitized_updates.get("api")
     if isinstance(api_updates, dict):
+        next_provider = str(api_updates.get("provider", existing.api.provider)).strip().lower()
+        if next_provider not in _VALID_API_PROVIDERS:
+            raise ValueError(f"Unsupported API provider: {next_provider!r}. Expected 'openai' or 'agy_cli'.")
+        api_updates["provider"] = next_provider
+        if "agy_bin" in api_updates:
+            api_updates["agy_bin"] = validate_agy_bin_path(api_updates.get("agy_bin"))
+        if "agy_agent" in api_updates:
+            submitted_agent = str(api_updates.get("agy_agent") or "").strip() or _DEFAULT_AGY_AGENT
+            api_updates["agy_agent"] = validate_agy_identifier(
+                submitted_agent, field_name="agy_agent", allow_empty=False
+            )
+        if (
+            next_provider == "agy_cli"
+            and existing.api.provider != "agy_cli"
+            and "model" not in api_updates
+            and existing.api.model in {"", _DEFAULT_OPENAI_MODEL}
+        ):
+            api_updates["model"] = _DEFAULT_AGY_MODEL
+        if next_provider == "agy_cli" and "model" in api_updates:
+            submitted_model = str(api_updates.get("model") or "").strip() or _DEFAULT_AGY_MODEL
+            api_updates["model"] = validate_agy_identifier(
+                submitted_model, field_name="model", allow_empty=False
+            )
         if "base_url" in api_updates:
-            api_updates["base_url"] = validate_http_url(api_updates.get("base_url"))
+            submitted_url = str(api_updates.get("base_url") or "").strip()
+            if submitted_url or next_provider == "openai":
+                api_updates["base_url"] = validate_http_url(submitted_url)
+            else:
+                api_updates["base_url"] = existing.api.base_url
         clear_key = bool(api_updates.pop("clear_api_key", False))
         api_updates.pop("api_key_masked", None)
         api_updates.pop("api_key_configured", None)

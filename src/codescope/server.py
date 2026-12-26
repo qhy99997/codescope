@@ -16,6 +16,7 @@ except ImportError:  # pragma: no cover - compatibility with mcp 1.x
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
 from codescope import get_data_dir
+from codescope.agy_backend import get_default_agy_pool
 from codescope.config import load_config
 from codescope.grep_engine import grep_search as run_grep_search
 from codescope.keepalive import KeepAliveManager
@@ -23,6 +24,7 @@ from codescope.llm_client import (
     ask_module_async,
     ask_modules_parallel_async,
     generate_module_summaries_async,
+    is_backend_configured,
 )
 from codescope.prompt_builder import get_git_dirty_files, inspect_workspace_shards
 from codescope.router import RouteResult, route_workspace_modules, sync_repo_index
@@ -412,7 +414,9 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
 
         async def _run() -> None:
             try:
-                updated = await generate_module_summaries_async(plan, scan, cfg, telemetry=telemetry)
+                updated = await generate_module_summaries_async(
+                    plan, scan, cfg, telemetry=telemetry, data_dir=resolved_data_dir
+                )
                 if not updated:
                     return
                 latest = load_shard_plan(ws_root, data_dir=resolved_data_dir)
@@ -519,9 +523,11 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         )
         summaries_updated = 0
         summaries_async_count = 0
-        if generate_summaries and rebuilt and cfg.api.api_key:
+        if generate_summaries and rebuilt and is_backend_configured(cfg):
             if wait_for_summaries:
-                summaries_updated = await generate_module_summaries_async(plan, scan, cfg, telemetry=telemetry)
+                summaries_updated = await generate_module_summaries_async(
+                    plan, scan, cfg, telemetry=telemetry, data_dir=resolved_data_dir
+                )
                 if summaries_updated:
                     save_shard_plan(plan, data_dir=resolved_data_dir)
             else:
@@ -689,6 +695,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             dirty_files=dirty,
             snapshot=snapshot,
             auto_rebase_reason=rebase_reason,
+            data_dir=resolved_data_dir,
         )
         if answer.ok:
             keepalive_mgr.record_real_activity(ws_root, module_id, cfg, hit_rate=answer.cache_hit_rate)
@@ -748,6 +755,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             snapshot=snapshot,
             auto_rebase_reason=rebase_reason,
             filter_irrelevant=filter_irrelevant,
+            data_dir=resolved_data_dir,
         )
         relevant_ok = [ans for ans in answers if ans.ok and not ans.is_irrelevant]
         excluded = [ans for ans in answers if ans.ok and ans.is_irrelevant]
@@ -854,6 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         mcp.run(transport="stdio")
     finally:
+        get_default_agy_pool().kill_all_sync()
         dashboard_mgr.stop()
     return 0
 

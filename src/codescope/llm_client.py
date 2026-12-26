@@ -27,6 +27,13 @@ _IRRELEVANT_GATE_SUFFIX = (
 )
 _FENCED_BLOCK_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*```$")
 
+from codescope.agy_backend import (
+    AgyWorkerPool,
+    get_default_agy_pool,
+    list_agy_models_async,
+    resolve_agy_binary,
+    run_agy_oneshot_async,
+)
 from codescope.config import CodeScopeConfig
 from codescope.grep_engine import grep_search
 from codescope.prompt_builder import AssembledPrompt, assemble_module_prompt
@@ -34,6 +41,13 @@ from codescope.scanner import ScanResult
 from codescope.sharder import ShardPlan, ShardSpec, resolve_shard_files
 from codescope.snapshot import BaselineSnapshot
 from codescope.telemetry import RequestTelemetry, TelemetryStore, compute_cost_metrics
+
+
+def is_backend_configured(config: CodeScopeConfig) -> bool:
+    """Return True if the active API provider is ready to accept LLM requests."""
+    if config.api.provider == "agy_cli":
+        return resolve_agy_binary(config.api.agy_bin) is not None
+    return bool(config.api.api_key)
 
 RG_TOOL_DEFINITION: dict[str, Any] = {
     "type": "function",
@@ -154,7 +168,10 @@ def _models_url(base_url: str) -> str:
 
 
 async def list_models_async(config: CodeScopeConfig) -> dict[str, Any]:
-    """Query OpenAI-compatible GET /models to discover available model IDs, status, and context lengths."""
+    """Query available model IDs from either Antigravity CLI (`agy models`) or OpenAI-compatible GET /models."""
+    if config.api.provider == "agy_cli":
+        return await list_agy_models_async(config)
+
     if not config.api.api_key:
         return {
             "ok": False,
@@ -222,12 +239,15 @@ def _format_answer_footer(
     update_mode: str = "cold_hot",
     diff_engine: str = "cold_hot",
     auto_rebase_reason: str = "",
+    provider: str = "openai",
+    session_turn: int = 0,
 ) -> str:
     hit_pct = answer.cache_hit_rate * 100.0
     mode_tag = f"diff_overlay({diff_engine})" if update_mode == "diff_overlay" else "cold_hot"
+    provider_tag = f" | backend=agy_cli(turn={session_turn})" if provider == "agy_cli" else ""
     rebase_tag = f" | auto_rebased=({auto_rebase_reason})" if auto_rebase_reason else ""
     stats = (
-        f"[CodeScope Stats] module={answer.module_id} | model={model} | mode={mode_tag}{rebase_tag} | "
+        f"[CodeScope Stats] module={answer.module_id} | model={model}{provider_tag} | mode={mode_tag}{rebase_tag} | "
         f"tokens=prompt({answer.prompt_tokens})/cached({answer.cached_tokens}, {hit_pct:.1f}%)/out({answer.completion_tokens}) | "
         f"timing=assemble({answer.assemble_ms:.1f}ms)+llm({answer.llm_ms:.1f}ms)+rg({answer.rg_ms:.1f}ms)={answer.total_ms:.1f}ms | "
         f"rounds={answer.tool_rounds} | "
@@ -377,6 +397,155 @@ def _execute_rg_tool_call(workspace_root: Path, arguments_raw: Any) -> tuple[str
         return f"rg_search error: {exc}", (time.perf_counter() - t0) * 1000.0
 
 
+async def _ask_module_via_agy_cli(
+    *,
+    assembled: AssembledPrompt,
+    scan: ScanResult,
+    module_id: str,
+    question: str,
+    prompt_question: str,
+    config: CodeScopeConfig,
+    telemetry: TelemetryStore,
+    wall_start: float,
+    auto_rebase_reason: str = "",
+    filter_irrelevant: bool = False,
+    data_dir: str | Path | None = None,
+    keep_warm: bool = True,
+    agy_pool: AgyWorkerPool | None = None,
+) -> ExpertAnswer:
+    resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
+    pool = agy_pool or get_default_agy_pool()
+    try:
+        res = await pool.run_module_turn(
+            workspace_root=scan.workspace_root,
+            module_id=module_id,
+            assembled=assembled,
+            prompt_question=prompt_question,
+            config=config,
+            data_dir=resolved_dir,
+            keep_warm=keep_warm,
+        )
+    except Exception as exc:
+        total_ms = (time.perf_counter() - wall_start) * 1000.0
+        err_str = str(exc) or exc.__class__.__name__
+        telemetry.record(
+            RequestTelemetry(
+                workspace_path=str(scan.workspace_root),
+                module_id=module_id,
+                model=config.api.model,
+                question_preview=question,
+                status="error",
+                error_message=err_str[:1000],
+                assemble_ms=assembled.assemble_ms,
+                total_ms=total_ms,
+                cold_tokens=assembled.cold_tokens,
+                shared_base_tokens=assembled.shared_base_tokens,
+                hot_tokens=assembled.hot_tokens,
+                currency=config.pricing.currency,
+            )
+        )
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=False,
+            text=f"[Module {module_id} Error] {err_str}",
+            error_message=err_str,
+            assemble_ms=assembled.assemble_ms,
+            total_ms=total_ms,
+            currency=config.pricing.currency,
+        )
+    total_ms = (time.perf_counter() - wall_start) * 1000.0
+    if not res.ok:
+        err_str = res.error_message or "agy_cli execution failed"
+        telemetry.record(
+            RequestTelemetry(
+                workspace_path=str(scan.workspace_root),
+                module_id=module_id,
+                model=config.api.model,
+                question_preview=question,
+                status="error",
+                error_message=err_str[:1000],
+                assemble_ms=assembled.assemble_ms,
+                llm_ms=res.llm_ms,
+                total_ms=total_ms,
+                cold_tokens=assembled.cold_tokens,
+                shared_base_tokens=assembled.shared_base_tokens,
+                hot_tokens=assembled.hot_tokens,
+                prompt_tokens=res.prompt_tokens,
+                cached_tokens=res.cached_tokens,
+                completion_tokens=res.completion_tokens,
+                currency=config.pricing.currency,
+            )
+        )
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=False,
+            text=f"[Module {module_id} Error] {err_str}",
+            error_message=err_str,
+            assemble_ms=assembled.assemble_ms,
+            llm_ms=res.llm_ms,
+            total_ms=total_ms,
+            currency=config.pricing.currency,
+        )
+
+    hit_rate, est_cost, saved_cost = compute_cost_metrics(
+        res.prompt_tokens,
+        res.cached_tokens,
+        res.completion_tokens,
+        config.pricing,
+    )
+    telemetry.record(
+        RequestTelemetry(
+            workspace_path=str(scan.workspace_root),
+            module_id=module_id,
+            model=config.api.model,
+            question_preview=question,
+            status="ok",
+            kind="ask",
+            assemble_ms=assembled.assemble_ms,
+            llm_ms=res.llm_ms,
+            rg_ms=0.0,
+            total_ms=total_ms,
+            tool_rounds=0,
+            cold_tokens=assembled.cold_tokens,
+            shared_base_tokens=assembled.shared_base_tokens,
+            hot_tokens=assembled.hot_tokens,
+            prompt_tokens=res.prompt_tokens,
+            cached_tokens=res.cached_tokens,
+            completion_tokens=res.completion_tokens,
+            cache_hit_rate=hit_rate,
+            estimated_cost=est_cost,
+            saved_cost=saved_cost,
+            currency=config.pricing.currency,
+        )
+    )
+    final_content = res.text
+    irrelevant = bool(filter_irrelevant and is_not_in_module_response(final_content))
+    answer = ExpertAnswer(
+        module_id=module_id,
+        ok=True,
+        text=final_content,
+        assemble_ms=assembled.assemble_ms,
+        llm_ms=res.llm_ms,
+        rg_ms=0.0,
+        total_ms=total_ms,
+        tool_rounds=0,
+        prompt_tokens=res.prompt_tokens,
+        cached_tokens=res.cached_tokens,
+        completion_tokens=res.completion_tokens,
+        cache_hit_rate=hit_rate,
+        estimated_cost=est_cost,
+        saved_cost=saved_cost,
+        currency=config.pricing.currency,
+        raw_content=final_content,
+        is_irrelevant=irrelevant,
+    )
+    answer.text = (
+        f"{final_content}"
+        f"{_format_answer_footer(answer, config.api.model, update_mode=assembled.update_mode, diff_engine=assembled.diff_engine, auto_rebase_reason=auto_rebase_reason, provider='agy_cli', session_turn=res.session_turn)}"
+    )
+    return answer
+
+
 async def ask_module_async(
     *,
     plan: ShardPlan,
@@ -392,6 +561,9 @@ async def ask_module_async(
     auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
     filter_irrelevant: bool = False,
+    data_dir: str | Path | None = None,
+    keep_warm: bool = True,
+    agy_pool: AgyWorkerPool | None = None,
 ) -> ExpertAnswer:
     """Ask a single module expert with 4-layer prefix stability, optional rg loop, and telemetry."""
     wall_start = time.perf_counter()
@@ -406,6 +578,23 @@ async def ask_module_async(
         context_cfg=config.context,
         snapshot=snapshot,
     )
+
+    if config.api.provider == "agy_cli":
+        return await _ask_module_via_agy_cli(
+            assembled=assembled,
+            scan=scan,
+            module_id=module_id,
+            question=question,
+            prompt_question=prompt_question,
+            config=config,
+            telemetry=telemetry,
+            wall_start=wall_start,
+            auto_rebase_reason=auto_rebase_reason,
+            filter_irrelevant=filter_irrelevant,
+            data_dir=data_dir,
+            keep_warm=keep_warm,
+            agy_pool=agy_pool,
+        )
 
     if not config.api.api_key:
         total_ms = (time.perf_counter() - wall_start) * 1000.0
@@ -690,11 +879,15 @@ async def ask_modules_parallel_async(
     auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
     filter_irrelevant: bool = True,
+    data_dir: str | Path | None = None,
+    keep_warm: bool = True,
+    agy_pool: AgyWorkerPool | None = None,
 ) -> list[ExpertAnswer]:
     """Run multiple stateless module expert questions with bounded concurrency."""
     sem = asyncio.Semaphore(max(1, config.sharding.max_concurrency))
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=config.api.timeout_seconds)
+    use_http = config.api.provider != "agy_cli"
+    owns_client = use_http and http_client is None
+    client = (http_client or httpx.AsyncClient(timeout=config.api.timeout_seconds)) if use_http else None
 
     async def _run_one(item: dict[str, str]) -> ExpertAnswer:
         mod_id = str(item.get("module_id") or "").strip()
@@ -722,8 +915,18 @@ async def ask_modules_parallel_async(
                     auto_rebase_reason=auto_rebase_reason,
                     http_client=client,
                     filter_irrelevant=filter_irrelevant,
+                    data_dir=data_dir,
+                    keep_warm=keep_warm,
+                    agy_pool=agy_pool,
                 )
             except KeyError as exc:
+                return ExpertAnswer(
+                    module_id=mod_id,
+                    ok=False,
+                    text=f"[Module {mod_id} Error] {exc}",
+                    error_message=str(exc),
+                )
+            except Exception as exc:
                 return ExpertAnswer(
                     module_id=mod_id,
                     ok=False,
@@ -734,7 +937,7 @@ async def ask_modules_parallel_async(
     try:
         return list(await asyncio.gather(*(_run_one(q) for q in queries)))
     finally:
-        if owns_client:
+        if owns_client and client is not None:
             await client.aclose()
 
 
@@ -748,6 +951,8 @@ async def probe_module_cache_async(
     dirty_files: set[str] | None = None,
     snapshot: BaselineSnapshot | None = None,
     http_client: httpx.AsyncClient | None = None,
+    data_dir: str | Path | None = None,
+    agy_pool: AgyWorkerPool | None = None,
 ) -> ExpertAnswer:
     """Send a minimal keep-alive probe using the exact 4-layer prefix & tool schema to test/refresh cache."""
     wall_start = time.perf_counter()
@@ -761,6 +966,115 @@ async def probe_module_cache_async(
         context_cfg=config.context,
         snapshot=snapshot,
     )
+
+    if config.api.provider == "agy_cli":
+        resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
+        pool = agy_pool or get_default_agy_pool()
+        try:
+            res = await pool.probe_module_cache(
+                workspace_root=scan.workspace_root,
+                module_id=module_id,
+                assembled=assembled,
+                config=config,
+                data_dir=resolved_dir,
+            )
+        except Exception as exc:
+            total_ms = (time.perf_counter() - wall_start) * 1000.0
+            err_str = str(exc) or exc.__class__.__name__
+            telemetry.record(
+                RequestTelemetry(
+                    workspace_path=str(scan.workspace_root),
+                    module_id=module_id,
+                    model=config.api.model,
+                    question_preview="[Cache Keep-Alive Probe]",
+                    status="error",
+                    kind="keepalive",
+                    error_message=err_str[:500],
+                    assemble_ms=assembled.assemble_ms,
+                    total_ms=total_ms,
+                    currency=config.pricing.currency,
+                )
+            )
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message=err_str,
+                assemble_ms=assembled.assemble_ms,
+                total_ms=total_ms,
+            )
+        total_ms = (time.perf_counter() - wall_start) * 1000.0
+        if not res.ok:
+            telemetry.record(
+                RequestTelemetry(
+                    workspace_path=str(scan.workspace_root),
+                    module_id=module_id,
+                    model=config.api.model,
+                    question_preview="[Cache Keep-Alive Probe]",
+                    status="error",
+                    kind="keepalive",
+                    error_message=(res.error_message or "agy probe failed")[:500],
+                    assemble_ms=assembled.assemble_ms,
+                    llm_ms=res.llm_ms,
+                    total_ms=total_ms,
+                    currency=config.pricing.currency,
+                )
+            )
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message=res.error_message,
+                assemble_ms=assembled.assemble_ms,
+                llm_ms=res.llm_ms,
+                total_ms=total_ms,
+            )
+
+        hit_rate, est_cost, saved_cost = compute_cost_metrics(
+            res.prompt_tokens,
+            res.cached_tokens,
+            res.completion_tokens,
+            config.pricing,
+        )
+        telemetry.record(
+            RequestTelemetry(
+                workspace_path=str(scan.workspace_root),
+                module_id=module_id,
+                model=config.api.model,
+                question_preview="[Cache Keep-Alive Probe]",
+                status="ok",
+                kind="keepalive",
+                assemble_ms=assembled.assemble_ms,
+                llm_ms=res.llm_ms,
+                total_ms=total_ms,
+                cold_tokens=assembled.cold_tokens,
+                shared_base_tokens=assembled.shared_base_tokens,
+                hot_tokens=assembled.hot_tokens,
+                prompt_tokens=res.prompt_tokens,
+                cached_tokens=res.cached_tokens,
+                completion_tokens=res.completion_tokens,
+                cache_hit_rate=hit_rate,
+                estimated_cost=est_cost,
+                saved_cost=saved_cost,
+                currency=config.pricing.currency,
+            )
+        )
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=True,
+            text="OK",
+            assemble_ms=assembled.assemble_ms,
+            llm_ms=res.llm_ms,
+            total_ms=total_ms,
+            prompt_tokens=res.prompt_tokens,
+            cached_tokens=res.cached_tokens,
+            completion_tokens=res.completion_tokens,
+            cache_hit_rate=hit_rate,
+            estimated_cost=est_cost,
+            saved_cost=saved_cost,
+            currency=config.pricing.currency,
+        )
+
     if not config.api.api_key:
         return ExpertAnswer(module_id=module_id, ok=False, text="", error_message="API key not configured")
 
@@ -872,18 +1186,104 @@ async def generate_module_summaries_async(
     *,
     telemetry: TelemetryStore | None = None,
     http_client: httpx.AsyncClient | None = None,
+    data_dir: str | Path | None = None,
 ) -> int:
-    """Optionally enrich shard summaries with short LLM descriptions when api_key is configured."""
-    if not config.api.api_key or not plan.shards:
+    """Optionally enrich shard summaries with short LLM descriptions when backend is configured."""
+    if not is_backend_configured(config) or not plan.shards:
         return 0
 
     file_map = resolve_shard_files(plan, scan)
+    sem = asyncio.Semaphore(max(1, config.sharding.max_concurrency))
+
+    if config.api.provider == "agy_cli":
+        resolved_dir = data_dir if data_dir is not None else (telemetry.data_dir if telemetry is not None else None)
+
+        async def _summarize_agy(shard: ShardSpec) -> bool:
+            files = file_map.get(shard.module_id, [])
+            if not files:
+                return False
+            sample_paths = "\n".join(f.rel_path for f in files[:60])
+            prompt = (
+                "你是代码库架构师。请仅用一句不超过50个汉字的中文概括该代码模块的核心职责，不要输出编号或额外解释。\n\n"
+                f"模块ID: {shard.module_id}\n目录: {', '.join(shard.dirs)}\n文件列表:\n{sample_paths}"
+            )
+            async with sem:
+                try:
+                    res = await run_agy_oneshot_async(
+                        prompt,
+                        config,
+                        data_dir=resolved_dir,
+                        timeout_seconds=min(float(config.api.timeout_seconds), 45.0),
+                    )
+                except Exception as exc:
+                    if telemetry is not None:
+                        telemetry.record(
+                            RequestTelemetry(
+                                workspace_path=str(scan.workspace_root),
+                                module_id=shard.module_id,
+                                model=config.api.model,
+                                question_preview=f"[Module Summary] {shard.module_id}",
+                                status="error",
+                                kind="summary",
+                                error_message=str(exc)[:200],
+                                currency=config.pricing.currency,
+                            )
+                        )
+                    return False
+                if not res.ok:
+                    if telemetry is not None:
+                        telemetry.record(
+                            RequestTelemetry(
+                                workspace_path=str(scan.workspace_root),
+                                module_id=shard.module_id,
+                                model=config.api.model,
+                                question_preview=f"[Module Summary] {shard.module_id}",
+                                status="error",
+                                kind="summary",
+                                error_message=(res.error_message or "agy summary failed")[:200],
+                                llm_ms=res.llm_ms,
+                                total_ms=res.llm_ms,
+                                currency=config.pricing.currency,
+                            )
+                        )
+                    return False
+                hit_rate, est_cost, saved_cost = compute_cost_metrics(
+                    res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
+                )
+                if telemetry is not None:
+                    telemetry.record(
+                        RequestTelemetry(
+                            workspace_path=str(scan.workspace_root),
+                            module_id=shard.module_id,
+                            model=config.api.model,
+                            question_preview=f"[Module Summary] {shard.module_id}",
+                            status="ok",
+                            kind="summary",
+                            llm_ms=res.llm_ms,
+                            total_ms=res.llm_ms,
+                            prompt_tokens=res.prompt_tokens,
+                            cached_tokens=res.cached_tokens,
+                            completion_tokens=res.completion_tokens,
+                            cache_hit_rate=hit_rate,
+                            estimated_cost=est_cost,
+                            saved_cost=saved_cost,
+                            currency=config.pricing.currency,
+                        )
+                    )
+                text = " ".join((res.text or "").splitlines()).strip()
+                if text:
+                    shard.summary = text[:80]
+                    return True
+                return False
+
+        results = await asyncio.gather(*(_summarize_agy(s) for s in plan.shards))
+        return sum(1 for r in results if r)
+
     url = _chat_completions_url(config.api.base_url)
     headers = {
         "Authorization": f"Bearer {config.api.api_key}",
         "Content-Type": "application/json",
     }
-    sem = asyncio.Semaphore(max(1, config.sharding.max_concurrency))
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=min(config.api.timeout_seconds, 30.0))
     updated = 0
@@ -975,8 +1375,104 @@ async def ping_api_async(
     config: CodeScopeConfig,
     *,
     telemetry: TelemetryStore | None = None,
+    data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Send a minimal probe completion request to verify endpoint connectivity."""
+    if config.api.provider == "agy_cli":
+        resolved_dir = data_dir if data_dir is not None else (telemetry.data_dir if telemetry is not None else None)
+        start = time.perf_counter()
+        try:
+            res = await run_agy_oneshot_async(
+                "Reply with OK only.",
+                config,
+                data_dir=resolved_dir,
+                timeout_seconds=min(float(config.api.timeout_seconds), 45.0),
+            )
+        except Exception as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            err_msg = str(exc) or exc.__class__.__name__
+            if telemetry is not None:
+                telemetry.record(
+                    RequestTelemetry(
+                        workspace_path="",
+                        module_id="_ping",
+                        model=config.api.model,
+                        question_preview="[API Ping · agy_cli]",
+                        status="error",
+                        kind="ping",
+                        error_message=err_msg[:300],
+                        llm_ms=latency_ms,
+                        total_ms=latency_ms,
+                        currency=config.pricing.currency,
+                    )
+                )
+            return {
+                "ok": False,
+                "status_code": 0,
+                "latency_ms": latency_ms,
+                "model": config.api.model,
+                "reply": "",
+                "error": err_msg,
+            }
+        latency_ms = round(res.llm_ms, 2)
+        if not res.ok:
+            if telemetry is not None:
+                telemetry.record(
+                    RequestTelemetry(
+                        workspace_path="",
+                        module_id="_ping",
+                        model=config.api.model,
+                        question_preview="[API Ping · agy_cli]",
+                        status="error",
+                        kind="ping",
+                        error_message=(res.error_message or "agy ping failed")[:300],
+                        llm_ms=latency_ms,
+                        total_ms=latency_ms,
+                        currency=config.pricing.currency,
+                    )
+                )
+            return {
+                "ok": False,
+                "status_code": 0,
+                "latency_ms": latency_ms,
+                "model": config.api.model,
+                "reply": "",
+                "error": res.error_message,
+            }
+        hit_rate, est_cost, saved_cost = compute_cost_metrics(
+            res.prompt_tokens, res.cached_tokens, res.completion_tokens, config.pricing
+        )
+        if telemetry is not None:
+            telemetry.record(
+                RequestTelemetry(
+                    workspace_path="",
+                    module_id="_ping",
+                    model=config.api.model,
+                    question_preview="[API Ping · agy_cli]",
+                    status="ok",
+                    kind="ping",
+                    llm_ms=latency_ms,
+                    total_ms=latency_ms,
+                    prompt_tokens=res.prompt_tokens,
+                    cached_tokens=res.cached_tokens,
+                    completion_tokens=res.completion_tokens,
+                    cache_hit_rate=hit_rate,
+                    estimated_cost=est_cost,
+                    saved_cost=saved_cost,
+                    currency=config.pricing.currency,
+                )
+            )
+        return {
+            "ok": True,
+            "status_code": 200,
+            "latency_ms": latency_ms,
+            "model": config.api.model,
+            "reply": res.text[:120],
+            "estimated_cost": round(est_cost, 6),
+            "currency": config.pricing.currency,
+            "error": "",
+        }
+
     if not config.api.api_key:
         return {
             "ok": False,

@@ -29,7 +29,7 @@ from typing import Any, Awaitable, Callable
 
 from codescope import get_data_dir
 from codescope.config import CodeScopeConfig, load_config
-from codescope.llm_client import ExpertAnswer, probe_module_cache_async
+from codescope.llm_client import ExpertAnswer, is_backend_configured, probe_module_cache_async
 from codescope.prompt_builder import get_git_dirty_files
 from codescope.sharder import ensure_shard_plan
 from codescope.snapshot import prepare_workspace_context
@@ -46,6 +46,13 @@ def _norm_ws(path: str | Path) -> str:
 
 def make_provider_key(base_url: str, model: str) -> str:
     return f"{base_url.strip().rstrip('/')}::{model.strip()}"
+
+
+def make_provider_key_for_config(cfg: CodeScopeConfig) -> str:
+    if cfg.api.provider == "agy_cli":
+        agent = (cfg.api.agy_agent or "codescope-expert").strip()
+        return f"agy_cli://{agent}::{cfg.api.model.strip()}"
+    return make_provider_key(cfg.api.base_url, cfg.api.model)
 
 
 def make_expert_key(workspace_path: str | Path, module_id: str) -> str:
@@ -164,7 +171,7 @@ class KeepAliveManager:
         """Record a real user/MCP ask_module event, waking both the expert and global scheduler."""
         now = self._now()
         ws_str = str(Path(workspace_path).expanduser().resolve())
-        pkey = make_provider_key(cfg.api.base_url, cfg.api.model)
+        pkey = make_provider_key_for_config(cfg)
         ekey = make_expert_key(ws_str, module_id)
         with self._lock:
             self._load_state()
@@ -223,12 +230,12 @@ class KeepAliveManager:
 
     def select_next_probe_locked(self, now: float, cfg: CodeScopeConfig) -> TrackedExpertState | None:
         """Select at most one due expert to probe next under the adaptive TTL rules."""
-        if not cfg.keepalive.enabled or not cfg.api.api_key:
+        if not cfg.keepalive.enabled or not is_backend_configured(cfg):
             return None
         if self._is_global_sleeping_locked(now, cfg):
             return None
 
-        pkey = make_provider_key(cfg.api.base_url, cfg.api.model)
+        pkey = make_provider_key_for_config(cfg)
         provider = self._ensure_provider_locked(pkey, cfg)
         if provider.mode == "disabled_low_ttl":
             return None
@@ -441,6 +448,7 @@ class KeepAliveManager:
             telemetry=telemetry,
             dirty_files=dirty,
             snapshot=snapshot,
+            data_dir=self.data_dir,
         )
 
     async def run_tick_async(self, *, cfg: CodeScopeConfig | None = None) -> dict[str, Any]:
@@ -480,7 +488,7 @@ class KeepAliveManager:
         """Return dashboard-friendly snapshot of adaptive TTL states & tracked experts."""
         active_cfg = cfg or load_config(data_dir=self.data_dir, apply_env=True)
         now = self._now()
-        pkey = make_provider_key(active_cfg.api.base_url, active_cfg.api.model)
+        pkey = make_provider_key_for_config(active_cfg)
         with self._lock:
             self._load_state()
             provider = self.providers.get(pkey) or ProviderTTLState(

@@ -17,6 +17,8 @@ codescope/
 ├── config.example.json         # 默认配置模板
 ├── pyproject.toml              # Python 3.11+ 依赖与打包配置
 ├── assets/logo.svg             # 插件图标
+├── agents/
+│   └── codescope-expert.md     # agy_cli 后端使用的纯上下文只读专家 Agent 容器
 ├── bin/
 │   ├── rg.exe                  # 独立内置 ripgrep 可执行文件
 │   └── open-dashboard.cmd      # 独立启动/打开管理面板脚本
@@ -31,10 +33,11 @@ codescope/
 
 ## 快速开始
 
-1. **配置 API 参数**：
-   - 运行 `bin\open-dashboard.cmd` 或在浏览器打开 `http://127.0.0.1:18765`。
-   - 进入 **Settings** 页面配置 OpenAI 兼容接口的 `base_url`、`api_key`、`model`，点击 **Ping API** 验证连通性。
-   - 也可通过环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` / `context` / `scanner` 参数。
+1. **配置模型后端**：
+   - 运行 `bin\open-dashboard.cmd` 或在浏览器打开 `http://127.0.0.1:18765`，进入 **Settings** 页面选择模型后端：
+     - **OpenAI 兼容 API（`provider = "openai"`）**：配置 `base_url`、`api_key`、`model`，点击 **测试连接** 验证连通性。
+     - **Antigravity 内置模型（`provider = "agy_cli"`）**：直接复用本机 Antigravity CLI（`agy`）的共享登录态与内置模型（如 `gemini-helium-medium`），无需 API Key；后端通过纯上下文只读 Agent（`agents/codescope-expert.md`）维持按模块复用的 `stream-json` 长会话与跨进程 `conversation_id` 持久化，并支持点击 **获取模型** 拉取 `agy models` 列表。
+   - 也可通过环境变量 `CODESCOPE_PROVIDER`、`CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`、`CODESCOPE_AGY_BIN`、`CODESCOPE_AGY_AGENT` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` / `context` / `scanner` 参数。
 
 2. **显式初始化工作区分片（防打扰机制）**：
    - 作为全局插件，日常聊天、通用问答、非代码目录与小规模单文件任务不会触发扫描或调用外部模型；`list_modules` 仅作只读检查，`ask_module` / `ask_modules_parallel` 不会静默初始化未分片目录。
