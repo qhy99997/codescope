@@ -1,4 +1,4 @@
-"""End-to-end stdio MCP test spawning real codescope.server and invoking all 6 tools."""
+"""End-to-end stdio MCP test spawning real codescope.server and invoking all 7 tools."""
 
 from __future__ import annotations
 
@@ -40,11 +40,15 @@ def _start_mock_openai(summary_delay_sec: float = 0.0) -> tuple[ThreadingHTTPSer
             is_summary = "模块ID:" in raw_body
             if is_summary and summary_delay_sec > 0:
                 time.sleep(summary_delay_sec)
-            reply_text = (
-                "异步生成的测试模块中文摘要。"
-                if is_summary
-                else "E2E 模块分析完成。\n\n## 跨模块线索\n- 无额外跨模块依赖"
-            )
+            messages = body.get("messages") or []
+            sys_content = next((str(m.get("content") or "") for m in messages if m.get("role") == "system"), "")
+            user_content = next((str(m.get("content") or "") for m in messages if m.get("role") == "user"), "")
+            if is_summary:
+                reply_text = "异步生成的测试模块中文摘要。"
+            elif "TRIGGER_IRRELEVANT_PAYMENTS" in user_content and "`payments`" in sys_content:
+                reply_text = "NOT_IN_MODULE"
+            else:
+                reply_text = "E2E 模块分析完成。\n\n## 跨模块线索\n- 无额外跨模块依赖"
             payload = {
                 "id": "chatcmpl-e2e",
                 "model": body.get("model", "e2e-model"),
@@ -137,12 +141,13 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
             async with ClientSession(read, write) as session:
                 await session.initialize()
 
-                # Verify exact 6 tools exposed
+                # Verify exact 7 tools exposed (including route_modules)
                 tools_resp = await session.list_tools()
                 tool_names = {t.name for t in tools_resp.tools}
                 assert tool_names == {
                     "init_workspace",
                     "list_modules",
+                    "route_modules",
                     "ask_module",
                     "ask_modules_parallel",
                     "grep_search",
@@ -158,9 +163,16 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert health_resp.status_code == 200
                 assert health_resp.json()["service"] == "codescope-dashboard"
 
-                # 1b. Uninitialized workspace guard: list_modules & ask_module must NOT auto-shard or call LLM
+                # 1b. Uninitialized workspace guard: list_modules, route_modules & ask_module must NOT auto-shard or call LLM
                 uninit_list = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "尚未初始化" in uninit_list
+                uninit_route = _extract_text(
+                    await session.call_tool(
+                        "route_modules",
+                        {"workspace_path": str(repo), "query": "login_user"},
+                    )
+                )
+                assert "尚未初始化" in uninit_route
                 uninit_ask = _extract_text(
                     await session.call_tool(
                         "ask_module",
@@ -203,11 +215,42 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "generated" not in init_out
                 assert init_elapsed < 0.45, f"Expected non-blocking init_workspace, took {init_elapsed:.2f}s"
 
-                # 3. list_modules
+                # 3. list_modules & route_modules (including hot-add & hot-delete realtime sync)
                 list_out = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "auth" in list_out
                 assert "payments" in list_out
                 assert "generated" not in list_out
+
+                route_out = _extract_text(
+                    await session.call_tool(
+                        "route_modules",
+                        {"workspace_path": str(repo), "query": "login_user session_token"},
+                    )
+                )
+                assert "CodeScope 本地模块路由" in route_out
+                assert "`auth`" in route_out
+                assert "auth/login.py" in route_out
+
+                hot_file = repo / "payments" / "refund_webhook.py"
+                hot_file.write_text("def handle_stripe_dispute_webhook():\n    return 'ok'\n", encoding="utf-8")
+                route_hot = _extract_text(
+                    await session.call_tool(
+                        "route_modules",
+                        {"workspace_path": str(repo), "query": "handle_stripe_dispute_webhook"},
+                    )
+                )
+                assert "`payments`" in route_hot
+                assert "payments/refund_webhook.py" in route_hot
+
+                hot_file.unlink()
+                route_del = _extract_text(
+                    await session.call_tool(
+                        "route_modules",
+                        {"workspace_path": str(repo), "query": "handle_stripe_dispute_webhook"},
+                    )
+                )
+                assert "低置信度告警" in route_del
+                assert "refund_webhook.py" not in route_del
 
                 # 4. grep_search
                 grep_out = _extract_text(
@@ -269,6 +312,138 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 # Verify persisted shards.json picked up the background LLM summaries
                 list_after = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "异步生成的测试模块中文摘要" in list_after
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_mcp_e2e_large_repo_folding_and_not_in_module_pruning(tmp_path: Path) -> None:
+    repo = tmp_path / "mega25_repo"
+    data_dir = tmp_path / "mega25_data"
+
+    # Build 25 modules across 5 domains under src/ (5 subdirs per domain) so module count > 20
+    domains = ["auth", "payments", "orders", "shipping", "analytics"]
+    for dom in domains:
+        for idx in range(5):
+            sub = repo / "src" / dom / f"part_{idx}"
+            sub.mkdir(parents=True)
+            (sub / f"{dom}_service_{idx}.py").write_text(
+                f"def run_{dom}_worker_{idx}(req):\n    return '{dom}_{idx}'\n" * 60,
+                encoding="utf-8",
+            )
+
+    # Also build a 2-module repo for clean NOT_IN_MODULE + keepalive isolation verification
+    gate_repo = tmp_path / "gate_repo"
+    (gate_repo / "auth").mkdir(parents=True)
+    (gate_repo / "payments").mkdir(parents=True)
+    (gate_repo / "auth" / "login.py").write_text("def verify_session():\n    return True\n" * 160, encoding="utf-8")
+    (gate_repo / "payments" / "charge.py").write_text("def process_charge():\n    return True\n" * 160, encoding="utf-8")
+
+    mock_srv, mock_base_url = _start_mock_openai(summary_delay_sec=0.0)
+    dash_port = _pick_free_port()
+
+    save_config(
+        {
+            "api": {
+                "base_url": mock_base_url,
+                "api_key": "sk-e2e-test-1234567890",
+                "model": "e2e-model",
+            },
+            "sharding": {
+                "target_tokens": 500,
+                "max_tokens": 900,
+            },
+            "dashboard": {
+                "enabled": True,
+                "host": "127.0.0.1",
+                "port": dash_port,
+            },
+        },
+        data_dir=data_dir,
+    )
+
+    env = os.environ.copy()
+    env["CODESCOPE_DATA_DIR"] = str(data_dir)
+    env["PYTHONUNBUFFERED"] = "1"
+    env.pop("CODESCOPE_API_KEY", None)
+    env.pop("CODESCOPE_BASE_URL", None)
+    env.pop("CODESCOPE_MODEL", None)
+
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "codescope.server", "--data-dir", str(data_dir)],
+        env=env,
+    )
+
+    try:
+        async with stdio_client(server_params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+
+                # 1. Init 25-module repo -> list_modules automatically folds into 2-level domains
+                init25 = _extract_text(
+                    await session.call_tool("init_workspace", {"workspace_path": str(repo), "refresh": True})
+                )
+                assert "自动两级折叠" in init25
+
+                folded = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
+                assert "自动两级折叠" in folded
+                assert "| `src/auth` |" in folded
+                assert "| `src/payments` |" in folded
+                assert "route_modules" in folded
+
+                # 2. Expand a single domain with domain="src/payments"
+                dom_view = _extract_text(
+                    await session.call_tool(
+                        "list_modules",
+                        {"workspace_path": str(repo), "domain": "src/payments"},
+                    )
+                )
+                assert "自动两级折叠" not in dom_view
+                assert "当前筛选域：`src/payments`" in dom_view
+                assert "src/payments/part_0" in dom_view
+                assert "src/auth/part_0" not in dom_view
+
+                # 3. Expand full table with detailed=True
+                full_view = _extract_text(
+                    await session.call_tool(
+                        "list_modules",
+                        {"workspace_path": str(repo), "detailed": True},
+                    )
+                )
+                assert "自动两级折叠" not in full_view
+                assert "src/auth/part_0" in full_view
+                assert "src/analytics/part_4" in full_view
+
+                # 4. Parallel NOT_IN_MODULE pruning & keepalive isolation
+                await session.call_tool("init_workspace", {"workspace_path": str(gate_repo), "refresh": True})
+                par_gated = _extract_text(
+                    await session.call_tool(
+                        "ask_modules_parallel",
+                        {
+                            "workspace_path": str(gate_repo),
+                            "queries": [
+                                {"module_id": "auth", "question": "Check TRIGGER_IRRELEVANT_PAYMENTS"},
+                                {"module_id": "payments", "question": "Check TRIGGER_IRRELEVANT_PAYMENTS"},
+                            ],
+                            "enable_rg": False,
+                            "filter_irrelevant": True,
+                        },
+                    )
+                )
+                assert "排除 1 个无关" in par_gated
+                assert "已排除 1 个无关模块（`payments`）" in par_gated
+                assert "Module `auth` (OK)" in par_gated
+                assert "Module `payments` (OK)" not in par_gated
+
+                # Confirm excluded module `payments` was NOT registered into keepalive
+                dash_out = _extract_text(await session.call_tool("get_dashboard_url", {"open_in_browser": False}))
+                m_url = re.search(r"http://127\.0\.0\.1:\d+", dash_out)
+                assert m_url is not None
+                st = httpx.get(f"{m_url.group(0)}/api/state", timeout=3.0).json()
+                ka_mods = [e["module_id"] for e in st["keepalive"]["experts"]]
+                assert ka_mods == ["auth"]
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()

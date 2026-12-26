@@ -25,6 +25,7 @@ from codescope.llm_client import (
     generate_module_summaries_async,
 )
 from codescope.prompt_builder import get_git_dirty_files, inspect_workspace_shards
+from codescope.router import RouteResult, route_workspace_modules, sync_repo_index
 from codescope.scanner import ScanResult, scan_workspace
 from codescope.sharder import ShardPlan, build_shard_plan, ensure_shard_plan, load_shard_plan, save_shard_plan
 from codescope.snapshot import (
@@ -53,6 +54,124 @@ _SERENA_HINT = (
 _BLOCKED_HOME_SUBDIRS: frozenset[str] = frozenset(
     {"desktop", "downloads", "documents", "pictures", "videos", "music", "appdata"}
 )
+
+_DOMAIN_CONTAINER_DIRS: frozenset[str] = frozenset(
+    {
+        "src",
+        "lib",
+        "libs",
+        "packages",
+        "pkg",
+        "apps",
+        "app",
+        "services",
+        "service",
+        "modules",
+        "crates",
+        "internal",
+        "cmd",
+        "plugins",
+        "components",
+        "backend",
+        "frontend",
+    }
+)
+
+
+def _derive_row_domain(row: dict[str, Any], *, collapse_containers: bool = True) -> str:
+    if row.get("is_test"):
+        return "tests"
+    dirs = [str(d).replace("\\", "/").strip("/") for d in (row.get("dirs") or [])]
+    non_root = [d for d in dirs if d and d != "."]
+    if not non_root:
+        return "."
+    parts = [p for p in non_root[0].split("/") if p]
+    if not parts:
+        return "."
+    if collapse_containers and len(parts) >= 2 and parts[0].lower() in _DOMAIN_CONTAINER_DIRS:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
+def _row_matches_domain(row: dict[str, Any], norm_domain: str) -> bool:
+    target = norm_domain.lower()
+    if target == "tests" and row.get("is_test"):
+        return True
+    dom2 = _derive_row_domain(row, collapse_containers=True).lower()
+    dom1 = _derive_row_domain(row, collapse_containers=False).lower()
+    if dom2 == target or dom1 == target:
+        return True
+    for raw_dir in row.get("dirs") or []:
+        d = str(raw_dir).replace("\\", "/").strip("/").lower() or "."
+        if d == target or (target != "." and d.startswith(target + "/")):
+            return True
+    return False
+
+
+def _format_route_result(workspace_root: Path, result: RouteResult) -> str:
+    sync_note = ""
+    if result.sync_stats is not None:
+        st = result.sync_stats
+        delta_parts = []
+        if st.updated:
+            delta_parts.append(f"+{st.updated}")
+        if st.removed:
+            delta_parts.append(f"-{st.removed}")
+        delta_str = f" ({'/'.join(delta_parts)})" if delta_parts else " (0 变更)"
+        sync_note = f"sync {st.elapsed_ms:.1f}ms{delta_str} + "
+
+    lines = [
+        f"# CodeScope 本地模块路由 — `{workspace_root}`",
+        f"- 查询：`{result.query}`",
+        (
+            f"- 范围：返回 Top {len(result.candidates)} / 共 {result.total_modules} 个模块"
+            f"（已索引 {result.indexed_files} 文件，测试分片：{'纳入' if result.include_tests else '默认排除'}）"
+            f" | 耗时：{sync_note}route {result.route_ms:.1f}ms"
+        ),
+    ]
+
+    if result.low_confidence:
+        lines.append("")
+        lines.append(
+            f"> ⚠️ **低置信度告警**：{result.low_confidence_reason}。"
+            "建议换一组更具体的英文代码符号/文件名关键词重试 `route_modules`，"
+            "或按顶层业务域查看 `list_modules` 后并发调用 `ask_modules_parallel`。"
+        )
+
+    if result.candidates:
+        lines.append("")
+        lines.append("| 排名 | module_id | 相关度 | 得分 | 文件 / Token | 命中词 | 核心命中文件与符号锚点 | 模块摘要 |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for idx, cand in enumerate(result.candidates, start=1):
+            mod_tag = f"`{cand.module_id}`" + (" (test)" if cand.is_test else "")
+            terms_str = ", ".join(cand.matched_terms[:6]) if cand.matched_terms else "-"
+            file_hints: list[str] = []
+            for fm in cand.top_files[:3]:
+                if fm.matched_symbols:
+                    syms = ", ".join(fm.matched_symbols[:2])
+                    file_hints.append(f"`{fm.rel_path}` ({syms})")
+                else:
+                    file_hints.append(f"`{fm.rel_path}`")
+            files_col = "<br>".join(file_hints) if file_hints else "(模块元数据命中)"
+            summary_txt = (cand.summary or "").replace("|", "/")
+            lines.append(
+                f"| {idx} | {mod_tag} | {cand.confidence} | {cand.score:.2f} | "
+                f"{cand.file_count} / {cand.total_tokens:,} | {terms_str} | {files_col} | {summary_txt} |"
+            )
+
+    if result.skipped_test_modules > 0:
+        lines.append("")
+        lines.append(
+            f"- 提示：已默认略过 {result.skipped_test_modules} 个测试分片；"
+            "如需排查测试代码，请传 `include_tests=True` 或在查询词中包含 `test`/`测试`。"
+        )
+
+    if result.candidates and not result.low_confidence:
+        top_ids = ", ".join(f"`{c.module_id}`" for c in result.candidates[:3])
+        lines.append(
+            f"- 下一步：可直接将候选模块（如 {top_ids}）并发传入 `ask_modules_parallel`（默认自动裁剪 `NOT_IN_MODULE` 无关回复）。"
+        )
+    return "\n".join(lines)
 
 
 def _check_unsafe_init_root(ws_root: Path) -> str | None:
@@ -153,6 +272,9 @@ def _format_module_directory(
     summaries_async_count: int = 0,
     preview: bool = False,
     dir_breakdown: str = "",
+    domain: str | None = None,
+    detailed: bool = False,
+    collapse_threshold: int = 20,
 ) -> str:
     if preview:
         status_note = "预览模式（未写入基线）"
@@ -164,10 +286,18 @@ def _format_module_directory(
         else "冷热迁移"
     )
     layer4_header = "Diff" if mode_label.startswith("冻结") else "热"
+
+    norm_domain = (domain or "").strip().replace("\\", "/").strip("/")
+    display_rows = shard_rows
+    domain_note = ""
+    if norm_domain:
+        display_rows = [row for row in shard_rows if _row_matches_domain(row, norm_domain)]
+        domain_note = f" | 当前筛选域：`{norm_domain}`（命中 {len(display_rows)}/{len(shard_rows)} 个模块）"
+
     lines = [
         f"# CodeScope 模块通讯录 — `{workspace_root}`",
         f"- 状态：{status_note}（基线时间：`{plan_created_at}` · 更新模式：`{mode_label}`）",
-        f"- 模块总数：{len(shard_rows)} | 共享底座文件数：{len(shared_base_files)}",
+        f"- 模块总数：{len(shard_rows)} | 共享底座文件数：{len(shared_base_files)}{domain_note}",
     ]
     if summaries_updated:
         lines.append(f"- LLM 自动摘要：已更新 {summaries_updated} 个模块摘要")
@@ -178,27 +308,82 @@ def _format_module_directory(
     if dashboard_url:
         lines.append(f"- 独立网页管理面板：{dashboard_url}")
 
-    lines.append("")
-    lines.append(
-        f"| module_id | 覆盖规则 (globs) | 文件数 (基线/变更) | Token 水位 (冷/共享/{layer4_header}/总计) | 模块摘要 |"
+    should_collapse = (
+        not norm_domain
+        and not detailed
+        and collapse_threshold > 0
+        and len(shard_rows) > collapse_threshold
     )
-    lines.append("| :--- | :--- | :--- | :--- | :--- |")
-    for row in shard_rows:
-        globs_txt = ", ".join(row["globs"][:3]) + (" ..." if len(row["globs"]) > 3 else "")
-        flags = []
-        if row["is_test"]:
-            flags.append("test")
-        if row["is_catchall"]:
-            flags.append("catch-all")
-        if row["over_budget"]:
-            flags.append("OVER-MAX")
-        if row.get("needs_rebase"):
-            flags.append("AUTO-REBASE-DUE")
-        mod_label = row["module_id"] + (f" ({','.join(flags)})" if flags else "")
-        files_col = f"{row['file_count']} ({row['cold_file_count']}/{row['hot_file_count']})"
-        tok_col = f"{row['cold_tokens']:,} / {row['shared_base_tokens']:,} / {row['hot_tokens']:,} / {row['total_tokens']:,}"
-        summary_txt = str(row["summary"]).replace("|", "/")
-        lines.append(f"| `{mod_label}` | `{globs_txt}` | {files_col} | {tok_col} | {summary_txt} |")
+
+    if norm_domain and not display_rows:
+        available_domains = sorted({_derive_row_domain(r, collapse_containers=True) for r in shard_rows})
+        lines.append("")
+        lines.append(
+            f"未找到与域 `{norm_domain}` 匹配的模块。可用业务域：{', '.join(f'`{d}`' for d in available_domains[:30])}"
+            + (f" 等共 {len(available_domains)} 个" if len(available_domains) > 30 else "")
+        )
+    elif should_collapse:
+        # Group by two-level domain (container/subdir) first; fall back to top-level dir if still > threshold
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in shard_rows:
+            dom = _derive_row_domain(row, collapse_containers=True)
+            groups.setdefault(dom, []).append(row)
+        if len(groups) > collapse_threshold:
+            top_groups: dict[str, list[dict[str, Any]]] = {}
+            for row in shard_rows:
+                dom = _derive_row_domain(row, collapse_containers=False)
+                top_groups.setdefault(dom, []).append(row)
+            if len(top_groups) < len(groups):
+                groups = top_groups
+
+        ordered_groups = sorted(
+            groups.items(),
+            key=lambda kv: (1 if kv[0] == "tests" else 0, -sum(r["total_tokens"] for r in kv[1]), kv[0]),
+        )
+        lines.append(
+            f"- 展示模式：已按顶层业务域自动两级折叠（共 {len(ordered_groups)} 个域，原 {len(shard_rows)} 个模块 > 阈值 {collapse_threshold}）"
+        )
+        lines.append("")
+        lines.append("| 业务域 (domain) | 模块数 | 文件总数 | Token 总计 | 代表模块 ID | 摘要概览 |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for dom, rows in ordered_groups:
+            mod_cnt = len(rows)
+            file_sum = sum(r["file_count"] for r in rows)
+            tok_sum = sum(r["total_tokens"] for r in rows)
+            rep_ids = ", ".join(f"`{r['module_id']}`" for r in rows[:3]) + (
+                f" 等{mod_cnt}个" if mod_cnt > 3 else ""
+            )
+            rep_sum = str(rows[0].get("summary") or "").replace("|", "/")
+            if len(rep_sum) > 48:
+                rep_sum = rep_sum[:45] + "..."
+            lines.append(f"| `{dom}` | {mod_cnt} | {file_sum:,} | {tok_sum:,} | {rep_ids} | {rep_sum} |")
+        lines.append("")
+        lines.append(
+            "- 提示：大型仓库推荐先调用 `route_modules(workspace_path, query=\"中英双语关键词\")` 毫秒级筛选 Top 3–5 候选模块，"
+            "或传入 `list_modules(workspace_path, domain=\"<业务域>\")` / `detailed=True` 查看完整明细。"
+        )
+    else:
+        lines.append("")
+        lines.append(
+            f"| module_id | 覆盖规则 (globs) | 文件数 (基线/变更) | Token 水位 (冷/共享/{layer4_header}/总计) | 模块摘要 |"
+        )
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
+        for row in display_rows:
+            globs_txt = ", ".join(row["globs"][:3]) + (" ..." if len(row["globs"]) > 3 else "")
+            flags = []
+            if row["is_test"]:
+                flags.append("test")
+            if row["is_catchall"]:
+                flags.append("catch-all")
+            if row["over_budget"]:
+                flags.append("OVER-MAX")
+            if row.get("needs_rebase"):
+                flags.append("AUTO-REBASE-DUE")
+            mod_label = row["module_id"] + (f" ({','.join(flags)})" if flags else "")
+            files_col = f"{row['file_count']} ({row['cold_file_count']}/{row['hot_file_count']})"
+            tok_col = f"{row['cold_tokens']:,} / {row['shared_base_tokens']:,} / {row['hot_tokens']:,} / {row['total_tokens']:,}"
+            summary_txt = str(row["summary"]).replace("|", "/")
+            lines.append(f"| `{mod_label}` | `{globs_txt}` | {files_col} | {tok_col} | {summary_txt} |")
 
     if dir_breakdown:
         lines.append("")
@@ -268,12 +453,14 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
     mcp = _MCPServer(
         "codescope",
         instructions=(
-            "CodeScope sharded long-context module experts & bundled ripgrep server. "
+            "CodeScope sharded long-context module experts, local BM25F module router, & bundled ripgrep server. "
             "Do NOT invoke CodeScope tools for casual chat, general Q&A, or non-code directories. "
             "In any code repository, `grep_search` (local ripgrep, zero LLM cost) and `codescope_lsp` (Serena, on-demand) "
             "work directly without `init_workspace`. "
-            "`init_workspace` (or the `codescope-init` skill) is ONLY required before calling `ask_module`/`ask_modules_parallel`; "
-            "`list_modules` is strictly read-only and never auto-initializes uninitialized repos. "
+            "`init_workspace` (or the `codescope-init` skill) is ONLY required before calling `route_modules`/`ask_module`/`ask_modules_parallel`; "
+            "`list_modules` and `route_modules` are strictly read-only on uninitialized repos and never auto-initialize. "
+            "On large repositories (> 8 modules) or when ownership is unclear, call `route_modules` with bilingual/code keywords first "
+            "to shortlist Top 3-5 modules locally (~10ms), then query them with `ask_modules_parallel` (which auto-filters NOT_IN_MODULE). "
             "Always verify target source files directly before editing. "
             "For symbol definitions and references, use codescope_lsp (Serena) and call "
             "activate_project(project=<workspace_root>) first; pre-warm with "
@@ -345,6 +532,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             if cfg.context.update_mode == "diff_overlay"
             else None
         )
+        # Pre-warm local BM25F router index (reuses snapshot in-memory text with near-zero extra disk IO)
+        sync_repo_index(ws_root, scan, data_dir=resolved_data_dir, snapshot=snapshot)
         shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
         dir_breakdown = _format_dir_breakdown(scan, shard_rows, force=False)
         output = _format_module_directory(
@@ -366,11 +555,17 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         return output
 
     @mcp.tool()
-    async def list_modules(workspace_path: str) -> str:
+    async def list_modules(
+        workspace_path: str,
+        domain: str | None = None,
+        detailed: bool = False,
+    ) -> str:
         """Read-only check of CodeScope module experts, glob rules, live Cold/Shared/Hot token water levels, and summaries.
 
         Strictly read-only: if the workspace has not been initialized yet, returns a lightweight status notice without
         scanning files, creating shard metadata, or calling external APIs.
+        When the repository has > 20 modules and neither `domain` nor `detailed=True` is set, automatically folds into a
+        two-level domain overview; pass `domain="<top/sub>"` to expand one domain or `detailed=True` for the full table.
         """
         ws_root = Path(workspace_path).expanduser().resolve()
         plan = load_shard_plan(ws_root, data_dir=resolved_data_dir)
@@ -397,7 +592,56 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             plan.shared_base_files,
             dashboard_mgr.url,
             rebuilt=False,
+            domain=domain,
+            detailed=detailed,
         )
+
+    @mcp.tool()
+    async def route_modules(
+        workspace_path: str,
+        query: str,
+        top_k: int = 5,
+        include_tests: bool | None = None,
+    ) -> str:
+        """Fast local BM25F router (zero LLM tokens, ~10ms) that ranks the most relevant module experts for a query.
+
+        Pass bilingual keywords and code symbol terms (e.g. `"auth refresh token jwt 鉴权 刷新令牌"`) for highest recall.
+        Prefer this on medium/large repositories (> 8 modules) or when module ownership is unclear; on small repos
+        (<= 8 modules), reading `list_modules` directly is usually sufficient.
+        Automatically excludes test shards (`is_test=True`) unless `query` contains test-intent keywords or
+        `include_tests=True`. Refuses uninitialized workspaces without scanning or writing state.
+        """
+        ws_root = Path(workspace_path).expanduser().resolve()
+        plan = load_shard_plan(ws_root, data_dir=resolved_data_dir)
+        if plan is None:
+            return _format_uninitialized_notice(ws_root, action="本地模块路由")
+
+        if not (query or "").strip():
+            return "请提供非空的 `query` 检索词（建议包含中英双语关键词或代码符号名，例如 `\"auth refresh token 鉴权 刷新令牌\"`）。"
+
+        cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
+        existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
+        scan = scan_workspace(
+            ws_root,
+            ignore_globs=cfg.scanner.ignore_globs,
+            known_files=snapshot_known_files(existing_snap),
+        )
+        index, sync_stats = sync_repo_index(
+            ws_root,
+            scan,
+            data_dir=resolved_data_dir,
+            snapshot=existing_snap,
+        )
+        route_res = route_workspace_modules(
+            plan,
+            scan,
+            index,
+            query,
+            top_k=top_k,
+            include_tests=include_tests,
+            sync_stats=sync_stats,
+        )
+        return _format_route_result(ws_root, route_res)
 
     @mcp.tool()
     async def ask_module(
@@ -455,10 +699,13 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         workspace_path: str,
         queries: list[dict[str, str]],
         enable_rg: bool = True,
+        filter_irrelevant: bool = True,
     ) -> str:
         """Ask multiple module experts concurrently under bounded concurrency (max_concurrency).
 
         Each item in `queries` must be `{"module_id": "<id>", "question": "<question>"}`.
+        With `filter_irrelevant=True` (default), modules without relevant code reply `NOT_IN_MODULE` and are pruned
+        before returning, saving output tokens and main-context budget without breaking Layer 1-3 prefix caches.
         Requires prior initialization via `init_workspace` (or the `codescope-init` skill).
         """
         if not queries:
@@ -500,13 +747,35 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             dirty_files=dirty,
             snapshot=snapshot,
             auto_rebase_reason=rebase_reason,
+            filter_irrelevant=filter_irrelevant,
         )
-        for ans in answers:
-            if ans.ok:
-                keepalive_mgr.record_real_activity(ws_root, ans.module_id, cfg, hit_rate=ans.cache_hit_rate)
+        relevant_ok = [ans for ans in answers if ans.ok and not ans.is_irrelevant]
+        excluded = [ans for ans in answers if ans.ok and ans.is_irrelevant]
+        errors = [ans for ans in answers if not ans.ok]
 
-        sections = [f"# CodeScope 并行模块调查结果（共 {len(answers)} 个查询）"]
-        for idx, ans in enumerate(answers, start=1):
+        # Only record real activity for relevant modules so excluded modules are NOT pulled into keep-alive
+        for ans in relevant_ok:
+            keepalive_mgr.record_real_activity(ws_root, ans.module_id, cfg, hit_rate=ans.cache_hit_rate)
+
+        summary_bits = [f"共 {len(answers)} 个查询"]
+        if excluded:
+            summary_bits.append(f"命中 {len(relevant_ok)} 个")
+            summary_bits.append(f"排除 {len(excluded)} 个无关")
+        if errors:
+            summary_bits.append(f"失败 {len(errors)} 个")
+        sections = [f"# CodeScope 并行模块调查结果（{'，'.join(summary_bits)}）"]
+        if excluded:
+            excluded_ids = ", ".join(f"`{ans.module_id}`" for ans in excluded)
+            sections.append(
+                f"- 门控过滤：已排除 {len(excluded)} 个无关模块（{excluded_ids}），节省输出上下文"
+            )
+        if not relevant_ok and not errors and excluded:
+            sections.append(
+                "\n> 所选模块均未找到与该问题直接相关的实现（均返回 `NOT_IN_MODULE`）。"
+                "建议调用 `route_modules(workspace_path, query=\"中英双语关键词\")` 扩大候选模块或更换关键词重试。"
+            )
+        kept = [*relevant_ok, *errors]
+        for idx, ans in enumerate(kept, start=1):
             status_tag = "OK" if ans.ok else "ERROR"
             sections.append(f"\n## [{idx}] Module `{ans.module_id}` ({status_tag})\n{ans.text}")
         return "\n".join(sections)

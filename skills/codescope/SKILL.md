@@ -16,27 +16,31 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
 | 调查目标 | 首选工具 | 说明 |
 | :--- | :--- | :--- |
 | 精确文本、报错信息、配置键与行号反查 | `codescope_experts.grep_search` | 优先使用内置 `bin/rg.exe`，自动遵循 `.gitignore` 与安全过滤 |
+| 大仓模块归属粗筛（> 8 模块或归属不明） | `codescope_experts.route_modules` | 纯本地 BM25F 索引（零 LLM 费用，约 10ms），实时对账增删改移并输出 Top 3–5 候选模块与符号锚点 |
 | 符号定义、全量引用、重构边界 | `codescope_lsp`（Serena） | 首次使用前须调用 `activate_project(project=<workspace_root>)` |
-| 宏观架构、跨模块影响、大文件（>400 行）或跨层 Bug 诊断 | `codescope_experts.ask_module` / `ask_modules_parallel` | 长上下文模块专家，4 层冷热布局保障前缀缓存稳定，收敛根因与可检索锚点 |
+| 宏观架构、跨模块影响、大文件（>400 行）或跨层 Bug 诊断 | `codescope_experts.ask_module` / `ask_modules_parallel` | 长上下文模块专家，4 层前缀缓存布局 + 并行 `NOT_IN_MODULE` 门控裁剪，收敛根因与可检索锚点 |
 
 ## 二、标准调查工作流
 
 ### 1. 首次启动与查看模块通讯录
 - **防打扰机制**：作为全局插件，日常聊天、通用问答、非代码目录和小规模单文件任务不会触发分片或外部专家调用。
-- **只读探测状态**：调用 `list_modules(workspace_path="<repo_root>")` 仅执行只读检查（若仓库尚未初始化，不会扫描目录，也不会创建分片或消耗 Token）。
+- **只读探测状态与大仓分层通讯录**：调用 `list_modules(workspace_path="<repo_root>", domain=None, detailed=False)` 仅执行只读检查（若仓库尚未初始化，不会扫描目录，也不会创建分片或消耗 Token）。当模块数 `> 20` 且未指定 `domain` / `detailed=True` 时，自动按顶层业务域两级折叠；可传 `domain="src/payment"` 展开单个域，或传 `detailed=True` 查看完整明细表。
 - **显式初始化（推荐使用 `codescope-init` 技能）**：首次为中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用：
-  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片，秒级完成）。
+  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片，秒级完成，并同步预热本地路由索引）。
   - 如需同时生成中文业务摘要，传 `generate_summaries=True`（默认**后台异步生成并自动写回基线**，不阻塞初始化返回；仅在明确需等待完成时传 `wait_for_summaries=True`）。
   - 如需在不写入基线的前提下预览拆分方案与子目录 Token 分布，可传 `preview=True`。
-- 分片元数据存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/shards.json`，保持目标仓库目录整洁。
-- `ask_module` / `ask_modules_parallel` 要求目标仓库已完成初始化，避免在未初始化目录上误发外部模型请求。
+- 分片元数据与本地路由索引均存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/`（`shards.json`、`baseline_snapshot.json.gz`、`module_index.json.gz`），保持目标仓库目录整洁。
+- `route_modules` / `ask_module` / `ask_modules_parallel` 要求目标仓库已完成初始化，避免在未初始化目录上误扫描或误发外部模型请求。
 
-### 2. 单模块与并发多模块调查
+### 2. 本地路由粗筛与并发多模块调查
 - 单点业务调查：调用 `ask_module(workspace_path, module_id, question, enable_rg=True)`。
 - 跨模块链路追踪与全仓核查（如审核交接文档、对照需求盘点实现进度，或准备批量读取多个 >400 行大文件时）：
   1. 先用只读 `list_modules` 确认已分片，避免在主会话直接批量整篇 `read_file` 塞爆上下文。
-  2. 根据模块通讯录锁定首批相关模块，使用 `ask_modules_parallel(workspace_path, queries=[...])` 将核查清单并发交给对应专家在外部消化。
-  3. 检查每个专家返回的 **`跨模块线索`** 小节，围绕新增线索发起下一轮 `ask_modules_parallel` 接力调查。
+  2. **锁定候选模块**：
+     - 小型仓库（≤ 8 模块）：直接从 `list_modules` 通讯录挑选目标模块。
+     - 中大型仓库（> 8 模块）或归属不明：先调用 `route_modules(workspace_path, query="auth refresh token jwt 鉴权 刷新令牌", top_k=5)`，建议传入**中英双语关键词与代码符号词**。工具会在约 10ms 内实时对账新增/修改/删除/改名及忽略规则并输出 Top 3–5 候选模块与核心文件/符号锚点；默认排除测试分片（`is_test=True`），仅在 `query` 包含 `test/spec/mock/单测/测试` 或显式 `include_tests=True` 时纳入。若返回低置信度提示，可换用更具体的英文代码符号词重试。
+  3. **并发查询与自动门控裁剪**：使用 `ask_modules_parallel(workspace_path, queries=[...], filter_irrelevant=True)` 并发提问。默认开启的 `NOT_IN_MODULE` 门控指令仅追加在 `[QUESTION]` 末尾（不破坏 Layer 1–3 前缀缓存），无关模块仅输出 `NOT_IN_MODULE` 并在服务端自动剔除（顶部保留紧凑排除摘要，且无关模块不进入后台保活队列）。
+  4. 检查每个命中专家返回的 **`跨模块线索`** 小节，围绕新增线索发起下一轮 `ask_modules_parallel` 接力调查。
 
 ### 3. 结合 Serena LSP 与源码核实
 - **按需延迟激活**：`codescope-init` 分片阶段不要顺带预激活 Serena（首次激活需加载语言服务与项目索引，冷启动较慢）；仅在确实需要符号定义跳转、全量引用追踪或安全重构时，再调用 `activate_project(project="<repo_root>")`。

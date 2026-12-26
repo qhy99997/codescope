@@ -11,16 +11,20 @@ from typing import Any
 
 import pytest
 
-from codescope.config import ApiConfig, CodeScopeConfig, ExpertConfig, PricingConfig, ShardingConfig
+from codescope.config import ApiConfig, CodeScopeConfig, ContextConfig, ExpertConfig, PricingConfig, ShardingConfig
 from codescope.llm_client import (
+    append_irrelevant_gate_instruction,
     ask_module_async,
     ask_modules_parallel_async,
     compute_retry_delay,
     extract_usage,
+    is_not_in_module_response,
     ping_api_async,
 )
+from codescope.prompt_builder import assemble_module_prompt
 from codescope.scanner import scan_workspace
 from codescope.sharder import build_shard_plan
+from codescope.snapshot import build_baseline_snapshot
 from codescope.telemetry import TelemetryStore
 
 
@@ -117,11 +121,51 @@ def _start_mock_llm_server(state: _MockLLMState) -> tuple[ThreadingHTTPServer, s
                             "completion_tokens": 120,
                             "prompt_cache_hit_tokens": 7500,
                         }
+                        tool_summary = f" (saw {len(tool_msgs)} rg results)" if tool_msgs else ""
+                        content = (
+                            f"分析结论：已定位核心逻辑{tool_summary}。\n\n"
+                            "## 跨模块线索\n- 无额外外部依赖"
+                        )
+                        payload = {
+                            "id": "chatcmpl-final",
+                            "model": body.get("model", "mock-model"),
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                            "usage": usage,
+                        }
                     elif mode == "gateway_cached":
                         usage = {
                             "prompt_tokens": 10000,
                             "completion_tokens": 100,
                             "cached_tokens": 6000,
+                        }
+                        tool_summary = f" (saw {len(tool_msgs)} rg results)" if tool_msgs else ""
+                        content = (
+                            f"分析结论：已定位核心逻辑{tool_summary}。\n\n"
+                            "## 跨模块线索\n- 无额外外部依赖"
+                        )
+                        payload = {
+                            "id": "chatcmpl-final",
+                            "model": body.get("model", "mock-model"),
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                            "usage": usage,
+                        }
+                    elif mode == "not_in_module_on_b":
+                        user_text = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+                        sys_text = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
+                        if "`mod-b`" in sys_text or "`mod_b`" in sys_text or "mod_b/b.py" in user_text:
+                            content = "  `NOT_IN_MODULE`。 \n"
+                        else:
+                            content = "核心逻辑在 mod_a/a.py 中。\n\n## 跨模块线索\n- 无"
+                        usage = {
+                            "prompt_tokens": 10000,
+                            "completion_tokens": 10,
+                            "prompt_tokens_details": {"cached_tokens": 8000},
+                        }
+                        payload = {
+                            "id": "chatcmpl-gate",
+                            "model": body.get("model", "mock-model"),
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                            "usage": usage,
                         }
                     else:
                         usage = {
@@ -130,17 +174,17 @@ def _start_mock_llm_server(state: _MockLLMState) -> tuple[ThreadingHTTPServer, s
                             "prompt_tokens_details": {"cached_tokens": 8000},
                         }
 
-                    tool_summary = f" (saw {len(tool_msgs)} rg results)" if tool_msgs else ""
-                    content = (
-                        f"分析结论：已定位核心逻辑{tool_summary}。\n\n"
-                        "## 跨模块线索\n- 无额外外部依赖"
-                    )
-                    payload = {
-                        "id": "chatcmpl-final",
-                        "model": body.get("model", "mock-model"),
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
-                        "usage": usage,
-                    }
+                        tool_summary = f" (saw {len(tool_msgs)} rg results)" if tool_msgs else ""
+                        content = (
+                            f"分析结论：已定位核心逻辑{tool_summary}。\n\n"
+                            "## 跨模块线索\n- 无额外外部依赖"
+                        )
+                        payload = {
+                            "id": "chatcmpl-final",
+                            "model": body.get("model", "mock-model"),
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}}],
+                            "usage": usage,
+                        }
 
                 encoded = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
@@ -355,6 +399,86 @@ async def test_llm_client_preserves_tools_schema_on_final_round_for_prefix_cache
         assert "tools" in state.requests[0] and state.requests[0]["tool_choice"] == "auto"
         assert "tools" in state.requests[1] and state.requests[1]["tool_choice"] == "auto"
         assert "tools" in state.requests[2] and state.requests[2]["tool_choice"] == "none"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_is_not_in_module_response_edge_cases() -> None:
+    assert is_not_in_module_response("NOT_IN_MODULE") is True
+    assert is_not_in_module_response("  not_in_module \n") is True
+    assert is_not_in_module_response("`NOT_IN_MODULE`.") is True
+    assert is_not_in_module_response("“NOT_IN_MODULE”。") is True
+    assert is_not_in_module_response("```text\nNOT_IN_MODULE\n```") is True
+    assert is_not_in_module_response("") is False
+    assert is_not_in_module_response("   ") is False
+    # Never false-positive on substantive answers that merely mention the sentinel token
+    assert is_not_in_module_response("该模块包含关键逻辑，因此不应输出 NOT_IN_MODULE。\n- 路径：`src/auth.py`") is False
+    assert is_not_in_module_response("NOT_IN_MODULE，但 src/auth.py 中有相关常量定义。") is False
+
+
+@pytest.mark.asyncio
+async def test_irrelevant_gate_preserves_prefix_cache_and_flags_answers(tmp_path: Path) -> None:
+    repo = tmp_path / "gate_repo"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_b").mkdir(parents=True)
+    (repo / "mod_a" / "a.py").write_text("def handle_alpha():\n    return 'alpha'\n" * 40, encoding="utf-8")
+    (repo / "mod_b" / "b.py").write_text("def handle_beta():\n    return 'beta'\n" * 40, encoding="utf-8")
+
+    scan = scan_workspace(repo)
+    plan = build_shard_plan(scan, ShardingConfig(target_tokens=300, max_tokens=500))
+    snapshot = build_baseline_snapshot(plan, scan)
+    mod_a = next(s.module_id for s in plan.shards if "mod-a" in s.module_id or "mod_a" in s.module_id)
+    mod_b = next(s.module_id for s in plan.shards if "mod-b" in s.module_id or "mod_b" in s.module_id)
+
+    # Byte-exact prefix stability assertion in BOTH diff_overlay and cold_hot modes
+    base_q = "Where is handle_alpha implemented?"
+    gated_q = append_irrelevant_gate_instruction(base_q)
+    for ctx_cfg, snap in [
+        (ContextConfig(update_mode="diff_overlay"), snapshot),
+        (ContextConfig(update_mode="cold_hot"), None),
+    ]:
+        p_plain = assemble_module_prompt(plan, scan, mod_a, base_q, context_cfg=ctx_cfg, snapshot=snap)
+        p_gated = assemble_module_prompt(plan, scan, mod_a, gated_q, context_cfg=ctx_cfg, snapshot=snap)
+        assert p_plain.layer1_system == p_gated.layer1_system
+        assert p_plain.prefix_1_2 == p_gated.prefix_1_2
+        assert p_plain.prefix_1_2_3 == p_gated.prefix_1_2_3
+        assert "NOT_IN_MODULE" not in p_gated.layer1_system
+        assert "NOT_IN_MODULE" in p_gated.messages[1]["content"].rsplit("[QUESTION]", 1)[-1]
+
+    # Parallel execution flags irrelevant module while keeping raw question in telemetry
+    state = _MockLLMState()
+    state.mode = "not_in_module_on_b"
+    server, base_url = _start_mock_llm_server(state)
+    store = TelemetryStore(data_dir=tmp_path / "data")
+    try:
+        cfg = CodeScopeConfig(
+            api=ApiConfig(base_url=base_url, api_key="sk-mock", model="mock", timeout_seconds=15),
+            sharding=ShardingConfig(target_tokens=300, max_tokens=500, max_concurrency=2),
+        )
+        answers = await ask_modules_parallel_async(
+            plan=plan,
+            scan=scan,
+            queries=[
+                {"module_id": mod_a, "question": base_q},
+                {"module_id": mod_b, "question": base_q},
+            ],
+            config=cfg,
+            telemetry=store,
+            enable_rg=False,
+            snapshot=snapshot,
+            filter_irrelevant=True,
+        )
+        by_mod = {a.module_id: a for a in answers}
+        assert by_mod[mod_a].ok is True and by_mod[mod_a].is_irrelevant is False
+        assert "核心逻辑在 mod_a/a.py" in by_mod[mod_a].raw_content
+        assert by_mod[mod_b].ok is True and by_mod[mod_b].is_irrelevant is True
+        assert "NOT_IN_MODULE" in by_mod[mod_b].raw_content
+
+        # Telemetry must store the clean user question without gating template noise
+        reqs = store.list_requests(limit=10)
+        assert len(reqs) == 2
+        assert all(r["question_preview"] == base_q for r in reqs)
     finally:
         server.shutdown()
         server.server_close()

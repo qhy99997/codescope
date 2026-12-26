@@ -18,6 +18,14 @@ logger = logging.getLogger("codescope.llm_client")
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", re.IGNORECASE)
 _MAX_RG_TOOL_OUTPUT_CHARS = 32_000
+_IRRELEVANT_SENTINEL = "NOT_IN_MODULE"
+_IRRELEVANT_GATE_SUFFIX = (
+    "\n\n[并行门控规则]\n"
+    "请先判断本模块源码与共享契约中是否包含与上述问题直接相关的实现、配置或跨模块调用线索：\n"
+    "- 若明确不含相关内容，请**不要调用 `rg_search`**，直接仅输出 `NOT_IN_MODULE`（不要附带任何其他文字或标点）。\n"
+    "- 若包含相关代码或直接线索，则正常按系统要求详尽作答。"
+)
+_FENCED_BLOCK_RE = re.compile(r"^```[a-zA-Z0-9_-]*\s*([\s\S]*?)\s*```$")
 
 from codescope.config import CodeScopeConfig
 from codescope.grep_engine import grep_search
@@ -76,6 +84,33 @@ class ExpertAnswer:
     estimated_cost: float = 0.0
     saved_cost: float = 0.0
     currency: str = "¥"
+    raw_content: str = ""
+    is_irrelevant: bool = False
+
+
+def append_irrelevant_gate_instruction(question: str) -> str:
+    """Append concise NOT_IN_MODULE gating instruction strictly to the tail of [QUESTION] (zero Layer 1-3 drift)."""
+    return f"{question.strip()}{_IRRELEVANT_GATE_SUFFIX}"
+
+
+def is_not_in_module_response(raw_text: str) -> bool:
+    """Return True iff the entire raw response is solely the NOT_IN_MODULE sentinel (case-insensitive)."""
+    if not raw_text:
+        return False
+    cleaned = raw_text.strip()
+    if not cleaned or len(cleaned) > 128:
+        return False
+    m_fence = _FENCED_BLOCK_RE.match(cleaned)
+    if m_fence:
+        cleaned = m_fence.group(1).strip()
+    # Strip surrounding quotes/backticks/whitespace and trailing sentence punctuation iteratively
+    while True:
+        prev = cleaned
+        cleaned = cleaned.strip(" \t\r\n`\"'“”‘’")
+        cleaned = cleaned.rstrip(".。!！:：;；")
+        if cleaned == prev:
+            break
+    return cleaned.upper() == _IRRELEVANT_SENTINEL
 
 
 def extract_usage(payload: dict[str, Any]) -> tuple[int, int, int]:
@@ -356,14 +391,16 @@ async def ask_module_async(
     snapshot: BaselineSnapshot | None = None,
     auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
+    filter_irrelevant: bool = False,
 ) -> ExpertAnswer:
     """Ask a single module expert with 4-layer prefix stability, optional rg loop, and telemetry."""
     wall_start = time.perf_counter()
+    prompt_question = append_irrelevant_gate_instruction(question) if filter_irrelevant else question
     assembled: AssembledPrompt = assemble_module_prompt(
         plan,
         scan,
         module_id,
-        question,
+        prompt_question,
         dirty_files=dirty_files,
         max_tokens=config.sharding.max_tokens,
         context_cfg=config.context,
@@ -572,6 +609,7 @@ async def ask_module_async(
             )
         )
 
+        irrelevant = bool(filter_irrelevant and is_not_in_module_response(final_content))
         answer = ExpertAnswer(
             module_id=module_id,
             ok=True,
@@ -588,6 +626,8 @@ async def ask_module_async(
             estimated_cost=est_cost,
             saved_cost=saved_cost,
             currency=config.pricing.currency,
+            raw_content=final_content,
+            is_irrelevant=irrelevant,
         )
         answer.text = (
             f"{final_content}"
@@ -649,6 +689,7 @@ async def ask_modules_parallel_async(
     snapshot: BaselineSnapshot | None = None,
     auto_rebase_reason: str = "",
     http_client: httpx.AsyncClient | None = None,
+    filter_irrelevant: bool = True,
 ) -> list[ExpertAnswer]:
     """Run multiple stateless module expert questions with bounded concurrency."""
     sem = asyncio.Semaphore(max(1, config.sharding.max_concurrency))
@@ -680,6 +721,7 @@ async def ask_modules_parallel_async(
                     snapshot=snapshot,
                     auto_rebase_reason=auto_rebase_reason,
                     http_client=client,
+                    filter_irrelevant=filter_irrelevant,
                 )
             except KeyError as exc:
                 return ExpertAnswer(

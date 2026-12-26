@@ -38,6 +38,7 @@ from codescope.llm_client import (
     ping_api_async,
 )
 from codescope.prompt_builder import get_git_dirty_files, inspect_workspace_shards
+from codescope.router import sync_repo_index
 from codescope.scanner import scan_workspace
 from codescope.sharder import (
     ensure_shard_plan,
@@ -538,6 +539,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if cfg.context.update_mode == "diff_overlay"
                 else None
             )
+            sync_repo_index(ws_dir, scan, data_dir=self.server.data_dir, snapshot=snapshot)
             shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
             self._send_json(
                 {
