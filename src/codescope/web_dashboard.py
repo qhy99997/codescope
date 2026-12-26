@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from codescope import __version__, get_data_dir
-from codescope.agy_backend import get_default_agy_pool, resolve_agy_binary
+from codescope.agy_backend import AgySessionStore, get_default_agy_pool, resolve_agy_binary
 from codescope.config import (
     CodeScopeConfig,
     get_masked_config,
@@ -33,6 +33,11 @@ from codescope.config import (
 )
 from codescope.grep_engine import grep_search as run_grep_search, resolve_rg_binary
 from codescope.keepalive import KeepAliveManager
+from codescope.lifecycle import (
+    check_unsafe_init_root,
+    start_workspace_lifecycle,
+    stop_workspace_lifecycle,
+)
 from codescope.llm_client import (
     ask_module_async,
     generate_module_summaries_async,
@@ -47,6 +52,7 @@ from codescope.sharder import (
     ensure_shard_plan,
     get_shards_state_path,
     list_persisted_shard_plans,
+    load_shard_plan,
     save_shard_plan,
 )
 from codescope.snapshot import (
@@ -56,15 +62,19 @@ from codescope.snapshot import (
     snapshot_known_files,
 )
 from codescope.telemetry import RequestTelemetry, TelemetryStore
+from codescope.workspace_state import (
+    STATUS_RUNNING,
+    STATUS_STOPPED,
+    WorkspaceStateStore,
+    normalize_workspace_key,
+)
 
 logger = logging.getLogger("codescope.dashboard")
 
 _LOOPBACK_HOSTNAMES = {"127.0.0.1", "localhost", "::1"}
 _STATIC_HTML_PATH = Path(__file__).resolve().parent / "static" / "dashboard.html"
 
-
-def _norm_path(path: str | Path) -> str:
-    return os.path.normcase(str(Path(path).expanduser().resolve())).replace("\\", "/").rstrip("/")
+_norm_path = normalize_workspace_key
 
 
 def _is_loopback_host_header(host_header: str, expected_port: int | None = None) -> bool:
@@ -150,6 +160,8 @@ class _LoopbackHTTPServer(ThreadingHTTPServer):
 
 def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tuple[list[str], dict[str, Any]]:
     plans = list_persisted_shard_plans(data_dir=data_dir)
+    ws_state = WorkspaceStateStore(data_dir=data_dir)
+    pool = get_default_agy_pool()
     shards_by_ws: dict[str, Any] = {}
     workspaces: list[str] = []
 
@@ -158,6 +170,9 @@ def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tup
         workspaces.append(ws)
         if selected_workspace and _norm_path(ws) != _norm_path(selected_workspace):
             continue
+
+        runtime_status = ws_state.get_status(ws)
+        warm_workers = pool.count_workspace_workers(ws, data_dir=data_dir)
 
         ws_path = Path(ws)
         if ws_path.is_dir():
@@ -187,6 +202,8 @@ def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tup
                     "repo_hash": plan.repo_hash,
                     "created_at": plan.created_at,
                     "baseline_mtime_ns": plan.baseline_mtime_ns,
+                    "runtime_status": runtime_status,
+                    "warm_workers": warm_workers,
                     "update_mode": effective_mode,
                     "configured_update_mode": ws_cfg.context.update_mode,
                     "snapshot_ready": snapshot is not None,
@@ -210,6 +227,8 @@ def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tup
             "repo_hash": plan.repo_hash,
             "created_at": plan.created_at,
             "baseline_mtime_ns": plan.baseline_mtime_ns,
+            "runtime_status": runtime_status,
+            "warm_workers": warm_workers,
             "target_tokens": plan.target_tokens,
             "max_tokens": plan.max_tokens,
             "shared_base_max_tokens": plan.shared_base_max_tokens,
@@ -405,6 +424,152 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json({"ok": False, "error": f"Not found: {route}"}, status=HTTPStatus.NOT_FOUND)
 
+    def _handle_workspace_init_or_refresh(self, route: str, body: dict[str, Any]) -> None:
+        workspace_path = str(body.get("workspace_path") or "").strip()
+        if not workspace_path:
+            self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        ws_dir = Path(workspace_path).expanduser().resolve()
+        force = bool(body.get("force", False))
+        already_initialized = load_shard_plan(ws_dir, data_dir=self.server.data_dir) is not None
+        if not force and (route == "/api/workspaces/init" or not already_initialized):
+            refusal = check_unsafe_init_root(ws_dir)
+            if refusal:
+                self._send_json({"ok": False, "error": refusal}, status=HTTPStatus.BAD_REQUEST)
+                return
+        if not ws_dir.is_dir():
+            self._send_json({"ok": False, "error": f"Directory not found: {ws_dir}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        cfg = load_config(data_dir=self.server.data_dir, workspace_path=ws_dir, apply_env=True)
+        plan, scan, _ = ensure_shard_plan(
+            ws_dir,
+            cfg.sharding,
+            data_dir=self.server.data_dir,
+            refresh=True,
+            ignore_globs=cfg.scanner.ignore_globs,
+        )
+        summaries_updated = 0
+        if bool(body.get("generate_summaries", False)) and is_backend_configured(cfg):
+            summaries_updated = asyncio.run(
+                generate_module_summaries_async(
+                    plan, scan, cfg, telemetry=self.server.telemetry, data_dir=self.server.data_dir
+                )
+            )
+            if summaries_updated:
+                save_shard_plan(plan, data_dir=self.server.data_dir)
+        snapshot = (
+            ensure_baseline_snapshot(ws_dir, plan, scan, data_dir=self.server.data_dir, force_rebuild=False)
+            if cfg.context.update_mode == "diff_overlay"
+            else None
+        )
+        sync_repo_index(ws_dir, scan, data_dir=self.server.data_dir, snapshot=snapshot)
+        runtime_status = WorkspaceStateStore(data_dir=self.server.data_dir).ensure_default_stopped(ws_dir)
+        shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
+        self._send_json(
+            {
+                "ok": True,
+                "workspace_path": str(ws_dir),
+                "runtime_status": runtime_status,
+                "shard_count": len(plan.shards),
+                "total_files": len(scan.files),
+                "total_tokens": scan.total_tokens,
+                "summaries_updated": summaries_updated,
+                "shards": shard_rows,
+            }
+        )
+
+    def _handle_workspace_start(self, body: dict[str, Any]) -> None:
+        workspace_path = str(body.get("workspace_path") or "").strip()
+        if not workspace_path:
+            self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        try:
+            res = asyncio.run(
+                start_workspace_lifecycle(
+                    workspace_path,
+                    data_dir=self.server.data_dir,
+                    warmup=bool(body.get("warmup", False)),
+                    include_tests=bool(body.get("include_tests", False)),
+                    force=bool(body.get("force", False)),
+                    telemetry=self.server.telemetry,
+                )
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "workspace_path": res.workspace_path,
+                "runtime_status": res.runtime_status,
+                "auto_initialized": res.auto_initialized,
+                "shard_count": res.shard_count,
+                "warmed_count": res.warmed_count,
+                "failed_count": res.failed_count,
+                "failed_modules": res.failed_modules,
+                "warmup_skipped_reason": res.warmup_skipped_reason,
+                "warm_workers": res.warm_workers,
+            }
+        )
+
+    def _handle_workspace_stop(self, body: dict[str, Any]) -> None:
+        all_ws = bool(body.get("all_workspaces", False))
+        workspace_path = str(body.get("workspace_path") or "").strip() or None
+        try:
+            res = asyncio.run(
+                stop_workspace_lifecycle(
+                    workspace_path,
+                    all_workspaces=all_ws,
+                    data_dir=self.server.data_dir,
+                )
+            )
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+        payload: dict[str, Any] = {
+            "ok": True,
+            "runtime_status": res.runtime_status,
+            "stopped_workspaces": res.stopped_workspaces,
+            "closed_workers": res.closed_workers,
+            "ignored_untracked": res.ignored_untracked,
+        }
+        if not all_ws and workspace_path:
+            payload["workspace_path"] = (
+                res.stopped_workspaces[0] if res.stopped_workspaces else str(Path(workspace_path).expanduser().resolve())
+            )
+        self._send_json(payload)
+
+    def _handle_workspace_remove(self, body: dict[str, Any]) -> None:
+        workspace_path = str(body.get("workspace_path") or "").strip()
+        if not workspace_path:
+            self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        asyncio.run(get_default_agy_pool().close_workspace_workers(workspace_path, data_dir=self.server.data_dir))
+        WorkspaceStateStore(data_dir=self.server.data_dir).delete(workspace_path)
+        removed_keepalive = KeepAliveManager(data_dir=self.server.data_dir).remove_workspace(workspace_path)
+        removed_agy_sessions = 0
+        if (self.server.data_dir / "agy_sessions.db").is_file():
+            removed_agy_sessions = AgySessionStore(data_dir=self.server.data_dir).delete_workspace(workspace_path)
+        removed_state = False
+        state_path = get_shards_state_path(workspace_path, data_dir=self.server.data_dir)
+        if state_path.parent.is_dir():
+            shutil.rmtree(state_path.parent, ignore_errors=True)
+            removed_state = True
+        cleared_logs = 0
+        if bool(body.get("clear_telemetry", False)):
+            cleared_logs = self.server.telemetry.clear(workspace_path=workspace_path)
+        self._send_json(
+            {
+                "ok": True,
+                "workspace_path": workspace_path,
+                "removed_state": removed_state,
+                "removed_keepalive": removed_keepalive,
+                "removed_agy_sessions": removed_agy_sessions,
+                "cleared_logs": cleared_logs,
+            }
+        )
+
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_loopback_security(require_origin_check=True):
             return
@@ -417,6 +582,14 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "error": f"Invalid JSON body: {exc}"}, status=HTTPStatus.BAD_REQUEST)
             return
+
+        try:
+            self._dispatch_post(route, body)
+        except Exception as exc:
+            logger.exception("Unhandled error in POST %s", route)
+            self._send_json({"ok": False, "error": f"Internal error: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    def _dispatch_post(self, route: str, body: dict[str, Any]) -> None:
 
         if route == "/api/config":
             try:
@@ -590,73 +763,19 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return
 
         if route in ("/api/shards/refresh", "/api/workspaces/init"):
-            workspace_path = str(body.get("workspace_path") or "").strip()
-            if not workspace_path:
-                self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
-                return
-            ws_dir = Path(workspace_path).expanduser().resolve()
-            if not ws_dir.is_dir():
-                self._send_json({"ok": False, "error": f"Directory not found: {ws_dir}"}, status=HTTPStatus.BAD_REQUEST)
-                return
+            self._handle_workspace_init_or_refresh(route, body)
+            return
 
-            cfg = load_config(data_dir=self.server.data_dir, workspace_path=ws_dir, apply_env=True)
-            plan, scan, _ = ensure_shard_plan(
-                ws_dir,
-                cfg.sharding,
-                data_dir=self.server.data_dir,
-                refresh=True,
-                ignore_globs=cfg.scanner.ignore_globs,
-            )
-            summaries_updated = 0
-            if bool(body.get("generate_summaries", False)) and is_backend_configured(cfg):
-                summaries_updated = asyncio.run(
-                    generate_module_summaries_async(
-                        plan, scan, cfg, telemetry=self.server.telemetry, data_dir=self.server.data_dir
-                    )
-                )
-                if summaries_updated:
-                    save_shard_plan(plan, data_dir=self.server.data_dir)
-            snapshot = (
-                ensure_baseline_snapshot(ws_dir, plan, scan, data_dir=self.server.data_dir, force_rebuild=False)
-                if cfg.context.update_mode == "diff_overlay"
-                else None
-            )
-            sync_repo_index(ws_dir, scan, data_dir=self.server.data_dir, snapshot=snapshot)
-            shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
-            self._send_json(
-                {
-                    "ok": True,
-                    "workspace_path": str(ws_dir),
-                    "shard_count": len(plan.shards),
-                    "total_files": len(scan.files),
-                    "total_tokens": scan.total_tokens,
-                    "summaries_updated": summaries_updated,
-                    "shards": shard_rows,
-                }
-            )
+        if route == "/api/workspaces/start":
+            self._handle_workspace_start(body)
+            return
+
+        if route == "/api/workspaces/stop":
+            self._handle_workspace_stop(body)
             return
 
         if route == "/api/workspaces/remove":
-            workspace_path = str(body.get("workspace_path") or "").strip()
-            if not workspace_path:
-                self._send_json({"ok": False, "error": "workspace_path is required"}, status=HTTPStatus.BAD_REQUEST)
-                return
-            removed_state = False
-            state_path = get_shards_state_path(workspace_path, data_dir=self.server.data_dir)
-            if state_path.parent.is_dir():
-                shutil.rmtree(state_path.parent, ignore_errors=True)
-                removed_state = True
-            cleared_logs = 0
-            if bool(body.get("clear_telemetry", False)):
-                cleared_logs = self.server.telemetry.clear(workspace_path=workspace_path)
-            self._send_json(
-                {
-                    "ok": True,
-                    "workspace_path": workspace_path,
-                    "removed_state": removed_state,
-                    "cleared_logs": cleared_logs,
-                }
-            )
+            self._handle_workspace_remove(body)
             return
 
         if route == "/api/ask":
@@ -673,6 +792,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             ws_dir = Path(workspace_path).expanduser().resolve()
             if not ws_dir.is_dir():
                 self._send_json({"ok": False, "error": f"Directory not found: {ws_dir}"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if not WorkspaceStateStore(data_dir=self.server.data_dir).is_running(ws_dir):
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": f"当前工作区专家已停止（stopped），请先点击「启动专家」或调用 start_workspace 后再试问。",
+                    },
+                    status=HTTPStatus.BAD_REQUEST,
+                )
                 return
             cfg = load_config(data_dir=self.server.data_dir, workspace_path=ws_dir, apply_env=True)
             plan, scan, _ = ensure_shard_plan(

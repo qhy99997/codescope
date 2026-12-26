@@ -10,6 +10,7 @@ from codescope.config import ApiConfig, CodeScopeConfig, KeepAliveConfig, Pricin
 from codescope.keepalive import KeepAliveManager, make_provider_key
 from codescope.llm_client import ExpertAnswer
 from codescope.telemetry import RequestTelemetry, TelemetryStore
+from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore
 
 
 class _FakeClock:
@@ -54,6 +55,7 @@ async def test_keepalive_probe_up_then_lock(tmp_path: Path) -> None:
     mgr = KeepAliveManager(data_dir=tmp_path / "data", now_fn=clock, probe_fn=fake_probe)
     ws = tmp_path / "repo"
     ws.mkdir()
+    WorkspaceStateStore(data_dir=tmp_path / "data").set_status(ws, STATUS_RUNNING)
 
     # Expert A at t=0, Expert B at t=10m
     mgr.record_real_activity(ws, "mod_a", cfg)
@@ -111,6 +113,7 @@ async def test_keepalive_30m_miss_pauses_older_and_probes_newest_at_25m(tmp_path
     mgr = KeepAliveManager(data_dir=tmp_path / "data", now_fn=clock, probe_fn=fake_probe)
     ws = tmp_path / "repo"
     ws.mkdir()
+    WorkspaceStateStore(data_dir=tmp_path / "data").set_status(ws, STATUS_RUNNING)
 
     # mod_a at t=0, mod_b at t=4m, newest mod_c at t=20m
     mgr.record_real_activity(ws, "mod_a", cfg)
@@ -162,6 +165,7 @@ async def test_keepalive_global_and_expert_sleep_and_low_ttl_disable(tmp_path: P
     mgr = KeepAliveManager(data_dir=tmp_path / "data1", now_fn=clock, probe_fn=always_hit)
     ws = tmp_path / "repo"
     ws.mkdir()
+    WorkspaceStateStore(data_dir=tmp_path / "data1").set_status(ws, STATUS_RUNNING)
 
     mgr.record_real_activity(ws, "mod_a", cfg)
     clock.advance_min(20)  # t=20: refresh #1 (interval -> 30m)
@@ -184,6 +188,7 @@ async def test_keepalive_global_and_expert_sleep_and_low_ttl_disable(tmp_path: P
 
     cfg_low = _make_cfg(initial_minutes=10, step_down_minutes=5, min_minutes=10)
     mgr_low = KeepAliveManager(data_dir=tmp_path / "data2", now_fn=clock, probe_fn=always_miss)
+    WorkspaceStateStore(data_dir=tmp_path / "data2").set_status(ws, STATUS_RUNNING)
     mgr_low.record_real_activity(ws, "mod_x", cfg_low)
     clock.advance_min(10)
     res_dis = await mgr_low.run_tick_async(cfg=cfg_low)

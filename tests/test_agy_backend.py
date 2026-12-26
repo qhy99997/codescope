@@ -51,6 +51,7 @@ from codescope.sharder import build_shard_plan, save_shard_plan
 from codescope.snapshot import build_baseline_snapshot, save_baseline_snapshot
 from codescope.telemetry import TelemetryStore
 from codescope.web_dashboard import DashboardServerManager
+from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore
 
 
 def _create_fake_agy_fixture(
@@ -493,7 +494,8 @@ async def test_agy_cli_session_reuse_diff_keepalive_rotation_and_parallel(
         assert logs[3]["is_probe"] is True
         assert logs[3]["pid"] == pid1
 
-        # KeepAliveManager state machine works without api_key when provider=agy_cli
+        # KeepAliveManager state machine works without api_key when provider=agy_cli (once workspace is running)
+        WorkspaceStateStore(data_dir=data_dir).set_status(repo, STATUS_RUNNING)
         now_box = [1000.0]
         ka = KeepAliveManager(data_dir=data_dir, now_fn=lambda: now_box[0])
         ka.record_real_activity(repo, mod_a, cfg, hit_rate=0.95)

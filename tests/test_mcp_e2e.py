@@ -1,4 +1,4 @@
-"""End-to-end stdio MCP test spawning real codescope.server and invoking all 7 tools."""
+"""End-to-end stdio MCP test spawning real codescope.server and invoking all 9 tools."""
 
 from __future__ import annotations
 
@@ -141,11 +141,13 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
             async with ClientSession(read, write) as session:
                 await session.initialize()
 
-                # Verify exact 7 tools exposed (including route_modules)
+                # Verify exact 9 tools exposed (including start_workspace, stop_workspace, route_modules)
                 tools_resp = await session.list_tools()
                 tool_names = {t.name for t in tools_resp.tools}
                 assert tool_names == {
                     "init_workspace",
+                    "start_workspace",
+                    "stop_workspace",
                     "list_modules",
                     "route_modules",
                     "ask_module",
@@ -182,11 +184,15 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "尚未初始化" in uninit_ask
                 assert not (data_dir / "state").exists()
 
-                # 1c. Dangerous root guard on init_workspace (home dir refused unless force=True)
+                # 1c. Dangerous root guard on init_workspace & start_workspace (home dir refused unless force=True)
                 home_refusal = _extract_text(
                     await session.call_tool("init_workspace", {"workspace_path": str(Path.home())})
                 )
                 assert "拒绝" in home_refusal
+                start_home_refusal = _extract_text(
+                    await session.call_tool("start_workspace", {"workspace_path": str(Path.home())})
+                )
+                assert "拒绝" in start_home_refusal
 
                 # 1d. Dry-run preview returns directory breakdown without writing shards.json
                 preview_out = _extract_text(
@@ -213,13 +219,35 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert "后台异步生成" in init_out
                 assert "activate_project" in init_out
                 assert "generated" not in init_out
+                assert "`stopped`" in init_out
                 assert init_elapsed < 0.45, f"Expected non-blocking init_workspace, took {init_elapsed:.2f}s"
+
+                # 2b. Newly initialized workspace defaults to stopped: ask_module / ask_modules_parallel are blocked,
+                #     while read-only list_modules, route_modules, and grep_search remain usable.
+                stopped_ask = _extract_text(
+                    await session.call_tool(
+                        "ask_module",
+                        {"workspace_path": str(repo), "module_id": "auth", "question": "Blocked while stopped"},
+                    )
+                )
+                assert "已停止" in stopped_ask
+                stopped_par = _extract_text(
+                    await session.call_tool(
+                        "ask_modules_parallel",
+                        {
+                            "workspace_path": str(repo),
+                            "queries": [{"module_id": "auth", "question": "Blocked while stopped"}],
+                        },
+                    )
+                )
+                assert "已停止" in stopped_par
 
                 # 3. list_modules & route_modules (including hot-add & hot-delete realtime sync)
                 list_out = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "auth" in list_out
                 assert "payments" in list_out
                 assert "generated" not in list_out
+                assert "`stopped`" in list_out
 
                 route_out = _extract_text(
                     await session.call_tool(
@@ -261,6 +289,14 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 )
                 assert "bundled_rg" in grep_out
                 assert "auth/login.py:2:" in grep_out
+
+                # 4b. start_workspace activates all experts (reusing existing shards)
+                start_out = _extract_text(
+                    await session.call_tool("start_workspace", {"workspace_path": str(repo)})
+                )
+                assert "CodeScope 专家已启动" in start_out
+                assert "`running`" in start_out
+                assert "复用已有分片基线" in start_out
 
                 # 5. ask_module
                 ask_out = _extract_text(
@@ -309,9 +345,37 @@ async def test_mcp_stdio_server_all_six_tools(tmp_path: Path) -> None:
                 assert st["summary"]["by_kind"]["grep"]["requests"] == 1
                 assert len(st["keepalive"]["experts"]) == 2
 
-                # Verify persisted shards.json picked up the background LLM summaries
+                # Verify persisted shards.json picked up the background LLM summaries and running state is visible
                 list_after = _extract_text(await session.call_tool("list_modules", {"workspace_path": str(repo)}))
                 assert "异步生成的测试模块中文摘要" in list_after
+                assert "`running`" in list_after
+
+                # Refreshing shards on an already-running workspace preserves running state
+                refresh_out = _extract_text(
+                    await session.call_tool("init_workspace", {"workspace_path": str(repo), "refresh": True})
+                )
+                assert "`running`" in refresh_out
+
+                # 7. stop_workspace halts experts while keeping read-only tools & state intact
+                stop_out = _extract_text(
+                    await session.call_tool("stop_workspace", {"workspace_path": str(repo)})
+                )
+                assert "CodeScope 专家已停止" in stop_out
+                assert "`stopped`" in stop_out
+                ask_after_stop = _extract_text(
+                    await session.call_tool(
+                        "ask_module",
+                        {"workspace_path": str(repo), "module_id": "auth", "question": "Should block after stop"},
+                    )
+                )
+                assert "已停止" in ask_after_stop
+                grep_after_stop = _extract_text(
+                    await session.call_tool(
+                        "grep_search",
+                        {"workspace_path": str(repo), "pattern": "LOGIN_OK"},
+                    )
+                )
+                assert "auth/login.py:2:" in grep_after_stop
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()
@@ -416,8 +480,12 @@ async def test_mcp_e2e_large_repo_folding_and_not_in_module_pruning(tmp_path: Pa
                 assert "src/auth/part_0" in full_view
                 assert "src/analytics/part_4" in full_view
 
-                # 4. Parallel NOT_IN_MODULE pruning & keepalive isolation
-                await session.call_tool("init_workspace", {"workspace_path": str(gate_repo), "refresh": True})
+                # 4. start_workspace auto-inits uninitialized gate_repo + parallel NOT_IN_MODULE pruning & keepalive isolation
+                auto_start = _extract_text(
+                    await session.call_tool("start_workspace", {"workspace_path": str(gate_repo)})
+                )
+                assert "CodeScope 专家已启动" in auto_start
+                assert "自动执行本地初始化" in auto_start
                 par_gated = _extract_text(
                     await session.call_tool(
                         "ask_modules_parallel",
@@ -444,6 +512,15 @@ async def test_mcp_e2e_large_repo_folding_and_not_in_module_pruning(tmp_path: Pa
                 st = httpx.get(f"{m_url.group(0)}/api/state", timeout=3.0).json()
                 ka_mods = [e["module_id"] for e in st["keepalive"]["experts"]]
                 assert ka_mods == ["auth"]
+                assert st["keepalive"]["experts"][0]["sleep_reason"] is None
+
+                # stop_workspace(all_workspaces=True) marks all workspaces stopped & pauses keep-alive
+                stop_all_out = _extract_text(
+                    await session.call_tool("stop_workspace", {"all_workspaces": True})
+                )
+                assert "已停止全部工作区专家" in stop_all_out
+                st_after = httpx.get(f"{m_url.group(0)}/api/state", timeout=3.0).json()
+                assert st_after["keepalive"]["experts"][0]["sleep_reason"] == "workspace_stopped"
     finally:
         mock_srv.shutdown()
         mock_srv.server_close()

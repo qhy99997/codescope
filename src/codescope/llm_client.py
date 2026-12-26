@@ -953,8 +953,10 @@ async def probe_module_cache_async(
     http_client: httpx.AsyncClient | None = None,
     data_dir: str | Path | None = None,
     agy_pool: AgyWorkerPool | None = None,
+    allow_cold_init: bool = False,
+    question_preview: str = "[Cache Keep-Alive Probe]",
 ) -> ExpertAnswer:
-    """Send a minimal keep-alive probe using the exact 4-layer prefix & tool schema to test/refresh cache."""
+    """Send a minimal keep-alive probe or warmup request using the exact 4-layer prefix & tool schema."""
     wall_start = time.perf_counter()
     assembled = assemble_module_prompt(
         plan,
@@ -971,13 +973,24 @@ async def probe_module_cache_async(
         resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
         pool = agy_pool or get_default_agy_pool()
         try:
-            res = await pool.probe_module_cache(
-                workspace_root=scan.workspace_root,
-                module_id=module_id,
-                assembled=assembled,
-                config=config,
-                data_dir=resolved_dir,
-            )
+            if allow_cold_init:
+                res = await pool.run_module_turn(
+                    workspace_root=scan.workspace_root,
+                    module_id=module_id,
+                    assembled=assembled,
+                    prompt_question="Reply with OK only.",
+                    config=config,
+                    data_dir=resolved_dir,
+                    keep_warm=True,
+                )
+            else:
+                res = await pool.probe_module_cache(
+                    workspace_root=scan.workspace_root,
+                    module_id=module_id,
+                    assembled=assembled,
+                    config=config,
+                    data_dir=resolved_dir,
+                )
         except Exception as exc:
             total_ms = (time.perf_counter() - wall_start) * 1000.0
             err_str = str(exc) or exc.__class__.__name__
@@ -986,7 +999,7 @@ async def probe_module_cache_async(
                     workspace_path=str(scan.workspace_root),
                     module_id=module_id,
                     model=config.api.model,
-                    question_preview="[Cache Keep-Alive Probe]",
+                    question_preview=question_preview,
                     status="error",
                     kind="keepalive",
                     error_message=err_str[:500],
@@ -1010,7 +1023,7 @@ async def probe_module_cache_async(
                     workspace_path=str(scan.workspace_root),
                     module_id=module_id,
                     model=config.api.model,
-                    question_preview="[Cache Keep-Alive Probe]",
+                    question_preview=question_preview,
                     status="error",
                     kind="keepalive",
                     error_message=(res.error_message or "agy probe failed")[:500],
@@ -1041,7 +1054,7 @@ async def probe_module_cache_async(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
                 model=config.api.model,
-                question_preview="[Cache Keep-Alive Probe]",
+                question_preview=question_preview,
                 status="ok",
                 kind="keepalive",
                 assemble_ms=assembled.assemble_ms,
@@ -1124,7 +1137,7 @@ async def probe_module_cache_async(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
                 model=config.api.model,
-                question_preview="[Cache Keep-Alive Probe]",
+                question_preview=question_preview,
                 status="ok",
                 kind="keepalive",
                 assemble_ms=assembled.assemble_ms,
@@ -1164,7 +1177,7 @@ async def probe_module_cache_async(
                 workspace_path=str(scan.workspace_root),
                 module_id=module_id,
                 model=config.api.model,
-                question_preview="[Cache Keep-Alive Probe]",
+                question_preview=question_preview,
                 status="error",
                 kind="keepalive",
                 error_message=str(exc)[:500],

@@ -27,6 +27,7 @@ from codescope.config import (
     validate_agy_identifier,
 )
 from codescope.prompt_builder import AssembledPrompt
+from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore, normalize_workspace_key
 
 logger = logging.getLogger("codescope.agy_backend")
 
@@ -55,8 +56,7 @@ CREATE TABLE IF NOT EXISTS agy_sessions (
 """
 
 
-def _norm_ws(path: str | Path) -> str:
-    return os.path.normcase(str(Path(path).expanduser().resolve())).replace("\\", "/").rstrip("/")
+_norm_ws = normalize_workspace_key
 
 
 def _sha256_text(text: str) -> str:
@@ -573,6 +573,20 @@ class AgySessionStore:
         except sqlite3.Error as exc:
             logger.debug("Failed to delete from agy_sessions.db: %s", exc)
 
+    def delete_workspace(self, workspace_path: str | Path) -> int:
+        """Delete all persisted agy session rows belonging to `workspace_path`."""
+        ws_prefix = f"{_norm_ws(workspace_path)}::"
+        try:
+            with self._session() as conn:
+                cur = conn.execute(
+                    "DELETE FROM agy_sessions WHERE substr(session_key, 1, ?) = ?",
+                    (len(ws_prefix), ws_prefix),
+                )
+                return int(cur.rowcount or 0)
+        except sqlite3.Error as exc:
+            logger.debug("Failed to delete workspace rows from agy_sessions.db: %s", exc)
+            return 0
+
 
 class _AgyStreamWorker:
     """Single long-lived `agy --input-format stream-json --output-format stream-json` subprocess."""
@@ -586,6 +600,9 @@ class _AgyStreamWorker:
         agent: str,
         conversation_id: str | None = None,
         mutation_seq: int = 0,
+        workspace_key: str = "",
+        data_dir: Path | None = None,
+        data_dir_key: str = "",
         on_register: Any = None,
         on_unregister: Any = None,
     ) -> None:
@@ -597,6 +614,9 @@ class _AgyStreamWorker:
             conversation_id or "", field_name="conversation_id", allow_empty=True
         )
         self.mutation_seq = mutation_seq
+        self.workspace_key = workspace_key
+        self.data_dir = data_dir
+        self.data_dir_key = data_dir_key or (_norm_ws(data_dir) if data_dir is not None else "")
         self.last_used_at = time.monotonic()
         self.proc: asyncio.subprocess.Process | None = None
         self._stderr_chunks: list[str] = []
@@ -941,16 +961,27 @@ class AgyWorkerPool:
             self._entries[pool_key] = (worker, asyncio.Lock())
 
     async def _reap_idle_on_loop(self, idle_seconds: float) -> int:
-        if idle_seconds <= 0:
-            return 0
         now = time.monotonic()
+        running_cache: dict[str, set[str] | None] = {}
         to_close: list[_AgyStreamWorker] = []
         for key, (worker, lock) in list(self._entries.items()):
             if lock.locked():
                 continue
             if worker is None:
                 self._entries.pop(key, None)
-            elif not worker.alive or (now - worker.last_used_at) >= idle_seconds:
+                continue
+            ws_inactive = False
+            if worker.data_dir is not None:
+                cache_k = worker.data_dir_key
+                if cache_k not in running_cache:
+                    running_cache[cache_k] = WorkspaceStateStore.list_status_keys_if_exists(
+                        worker.data_dir, STATUS_RUNNING
+                    )
+                running_keys = running_cache[cache_k]
+                if running_keys is not None:
+                    ws_inactive = worker.workspace_key not in running_keys
+            is_idle_expired = idle_seconds > 0 and (now - worker.last_used_at) >= idle_seconds
+            if not worker.alive or ws_inactive or is_idle_expired:
                 self._entries.pop(key, None)
                 to_close.append(worker)
         if to_close:
@@ -963,14 +994,103 @@ class AgyWorkerPool:
                 return 0
         return int(await self._submit(self._reap_idle_on_loop(idle_seconds)))
 
-    async def _close_all_on_loop(self) -> None:
-        workers = [w for w, _ in self._entries.values() if w is not None]
-        self._entries.clear()
+    def count_workspace_workers(
+        self,
+        workspace_path: str | Path,
+        *,
+        data_dir: Path | None = None,
+    ) -> int:
+        """Thread-safe live count of active warm workers belonging to `workspace_path`."""
+        ws_norm = _norm_ws(workspace_path)
+        dd_norm = _norm_ws(data_dir) if data_dir is not None else None
         with self._guard:
-            extra = [w for w in self._active_workers if w not in workers]
-        all_workers = workers + extra
-        if all_workers:
-            await asyncio.gather(*(w.close(force=True) for w in all_workers), return_exceptions=True)
+            return sum(
+                1
+                for w in self._active_workers
+                if w.alive
+                and w.workspace_key == ws_norm
+                and (dd_norm is None or w.data_dir_key == dd_norm)
+            )
+
+    async def _close_workspace_workers_on_loop(self, ws_norm: str, dd_norm: str | None) -> int:
+        to_close: list[_AgyStreamWorker] = []
+        for key, (worker, lock) in list(self._entries.items()):
+            if worker is not None:
+                matched = worker.workspace_key == ws_norm and (dd_norm is None or worker.data_dir_key == dd_norm)
+            else:
+                matched = (
+                    key.startswith(f"{dd_norm}::{ws_norm}::")
+                    if dd_norm is not None
+                    else f"::{ws_norm}::" in key
+                )
+            if not matched:
+                continue
+            if lock.locked():
+                self._entries[key] = (None, lock)
+            else:
+                self._entries.pop(key, None)
+            if worker is not None:
+                to_close.append(worker)
+        with self._guard:
+            for w in list(self._active_workers):
+                if (
+                    w.workspace_key == ws_norm
+                    and (dd_norm is None or w.data_dir_key == dd_norm)
+                    and w not in to_close
+                ):
+                    to_close.append(w)
+        live_count = sum(1 for w in to_close if w.alive)
+        if to_close:
+            await asyncio.gather(*(w.close(force=True) for w in to_close), return_exceptions=True)
+        return live_count
+
+    async def close_workspace_workers(
+        self,
+        workspace_path: str | Path,
+        *,
+        data_dir: Path | None = None,
+    ) -> int:
+        """Immediately close all live warm workers belonging to `workspace_path` without stopping the pool loop."""
+        with self._guard:
+            if self._loop is None or self._loop.is_closed():
+                return 0
+        ws_norm = _norm_ws(workspace_path)
+        dd_norm = _norm_ws(data_dir) if data_dir is not None else None
+        return int(await self._submit(self._close_workspace_workers_on_loop(ws_norm, dd_norm)))
+
+    async def close_all_workers(self, *, data_dir: Path | None = None) -> int:
+        """Immediately close all live warm workers (optionally scoped to `data_dir`) while keeping the pool loop ready."""
+        with self._guard:
+            if self._loop is None or self._loop.is_closed():
+                return 0
+        dd_norm = _norm_ws(data_dir) if data_dir is not None else None
+        return int(await self._submit(self._close_all_on_loop(dd_norm=dd_norm)))
+
+    async def _close_all_on_loop(self, *, dd_norm: str | None = None) -> int:
+        to_close: list[_AgyStreamWorker] = []
+        for key, (worker, lock) in list(self._entries.items()):
+            if dd_norm is not None:
+                matched = (
+                    worker.data_dir_key == dd_norm
+                    if worker is not None
+                    else key.startswith(f"{dd_norm}::")
+                )
+                if not matched:
+                    continue
+            if lock.locked():
+                self._entries[key] = (None, lock)
+            else:
+                self._entries.pop(key, None)
+            if worker is not None:
+                to_close.append(worker)
+        with self._guard:
+            for w in list(self._active_workers):
+                if (dd_norm is None or w.data_dir_key == dd_norm) and w not in to_close:
+                    to_close.append(w)
+        live_count = sum(1 for w in to_close if w.alive)
+        if to_close:
+            await asyncio.gather(*(w.close(force=True) for w in to_close), return_exceptions=True)
+        return live_count
 
     async def close_current_loop_workers(self) -> None:
         with self._guard:
@@ -1066,6 +1186,8 @@ class AgyWorkerPool:
         store = AgySessionStore(data_dir=data_dir)
         skey = store.make_key(workspace_root, module_id, model_name, agent_name)
         pool_key = self._make_pool_key(data_dir, skey)
+        ws_norm = _norm_ws(workspace_root)
+        dd_norm = _norm_ws(data_dir)
         prefix_hash = _sha256_text(assembled.prefix_1_2_3)
         layer4_hash = _sha256_text(assembled.layer4_hot)
         clean_cwd = _ensure_clean_agy_cwd(data_dir)
@@ -1074,6 +1196,11 @@ class AgyWorkerPool:
         lock, _ = self._get_lock_and_worker_on_loop(pool_key)
         async with lock:
             _, warm_worker = self._get_lock_and_worker_on_loop(pool_key)
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                if warm_worker is not None:
+                    await warm_worker.close(force=True)
+                    self._set_worker_on_loop(pool_key, None)
+                return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; request aborted.")
             saved = store.get(skey)
 
             can_resume = (
@@ -1116,6 +1243,9 @@ class AgyWorkerPool:
                         agent=agent_name,
                         conversation_id=saved.conversation_id,
                         mutation_seq=saved.mutation_seq,
+                        workspace_key=ws_norm,
+                        data_dir=data_dir,
+                        data_dir_key=dd_norm,
                         on_register=self._register_worker,
                         on_unregister=self._unregister_worker,
                     )
@@ -1124,6 +1254,16 @@ class AgyWorkerPool:
                     res = await _send_message_sequence(
                         worker, followup_messages, timeout_seconds=config.api.timeout_seconds
                     )
+                    if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                        await worker.close(force=True)
+                        self._set_worker_on_loop(pool_key, None)
+                        return AgyTurnResult(
+                            ok=False,
+                            text="",
+                            conversation_id=saved.conversation_id,
+                            error_message="Workspace stopped during request.",
+                            llm_ms=res.llm_ms,
+                        )
                     if res.ok:
                         new_seq = saved.mutation_seq + 1
                         new_turn = saved.turn_count + 1
@@ -1180,11 +1320,17 @@ class AgyWorkerPool:
             retries = max(0, int(config.api.max_retries))
             last_res: AgyTurnResult | None = None
             for attempt in range(retries + 1):
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    self._set_worker_on_loop(pool_key, None)
+                    return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; request aborted.")
                 fresh_worker = _AgyStreamWorker(
                     agy_bin=agy_bin,
                     cwd=clean_cwd,
                     model=model_name,
                     agent=agent_name,
+                    workspace_key=ws_norm,
+                    data_dir=data_dir,
+                    data_dir_key=dd_norm,
                     on_register=self._register_worker,
                     on_unregister=self._unregister_worker,
                 )
@@ -1193,6 +1339,15 @@ class AgyWorkerPool:
                         fresh_worker, turn1_messages, timeout_seconds=config.api.timeout_seconds
                     )
                     last_res = res
+                    if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                        await fresh_worker.close(force=True)
+                        self._set_worker_on_loop(pool_key, None)
+                        return AgyTurnResult(
+                            ok=False,
+                            text="",
+                            error_message="Workspace stopped during request.",
+                            llm_ms=res.llm_ms,
+                        )
                     if res.ok:
                         fresh_worker.mutation_seq = 1
                         if res.conversation_id:
@@ -1282,6 +1437,8 @@ class AgyWorkerPool:
         store = AgySessionStore(data_dir=data_dir)
         skey = store.make_key(workspace_root, module_id, model_name, agent_name)
         pool_key = self._make_pool_key(data_dir, skey)
+        ws_norm = _norm_ws(workspace_root)
+        dd_norm = _norm_ws(data_dir)
         prefix_hash = _sha256_text(assembled.prefix_1_2_3)
         clean_cwd = _ensure_clean_agy_cwd(data_dir)
         max_turns = max(1, int(config.api.agy_max_session_turns))
@@ -1289,6 +1446,11 @@ class AgyWorkerPool:
         lock, _ = self._get_lock_and_worker_on_loop(pool_key)
         async with lock:
             _, warm_worker = self._get_lock_and_worker_on_loop(pool_key)
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                if warm_worker is not None:
+                    await warm_worker.close(force=True)
+                    self._set_worker_on_loop(pool_key, None)
+                return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; probe aborted.")
             saved = store.get(skey)
             if saved is None or not saved.conversation_id or saved.prefix_hash != prefix_hash:
                 return AgyTurnResult(
@@ -1327,6 +1489,9 @@ class AgyWorkerPool:
                     agent=agent_name,
                     conversation_id=saved.conversation_id,
                     mutation_seq=saved.mutation_seq,
+                    workspace_key=ws_norm,
+                    data_dir=data_dir,
+                    data_dir_key=dd_norm,
                     on_register=self._register_worker,
                     on_unregister=self._unregister_worker,
                 )
@@ -1336,6 +1501,16 @@ class AgyWorkerPool:
                     "Reply with OK only.",
                     timeout_seconds=min(float(config.api.timeout_seconds), 60.0),
                 )
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    await probe_worker.close(force=True)
+                    self._set_worker_on_loop(pool_key, None)
+                    return AgyTurnResult(
+                        ok=False,
+                        text="",
+                        conversation_id=saved.conversation_id,
+                        error_message="Workspace stopped during probe.",
+                        llm_ms=res.llm_ms,
+                    )
                 if res.ok:
                     new_seq = saved.mutation_seq + 1
                     probe_worker.mutation_seq = new_seq

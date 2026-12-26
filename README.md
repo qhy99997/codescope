@@ -39,10 +39,11 @@ codescope/
      - **Antigravity 内置模型（`provider = "agy_cli"`）**：直接复用本机 Antigravity CLI（`agy`）的共享登录态与内置模型（如 `gemini-helium-medium`），无需 API Key；后端通过纯上下文只读 Agent（`agents/codescope-expert.md`）维持按模块复用的 `stream-json` 长会话与跨进程 `conversation_id` 持久化，并支持点击 **获取模型** 拉取 `agy models` 列表。
    - 也可通过环境变量 `CODESCOPE_PROVIDER`、`CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`、`CODESCOPE_AGY_BIN`、`CODESCOPE_AGY_AGENT` 覆盖接口参数，或通过目标仓库根目录的 `.codescope.json` 覆盖 `sharding` / `expert` / `context` / `scanner` 参数。
 
-2. **显式初始化工作区分片（防打扰机制）**：
-   - 作为全局插件，日常聊天、通用问答、非代码目录与小规模单文件任务不会触发扫描或调用外部模型；`list_modules` 仅作只读检查，`ask_module` / `ask_modules_parallel` 不会静默初始化未分片目录。
-   - 首次为目标中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用 `init_workspace(workspace_path="<repo_root>")`（默认 `generate_summaries=False`，零 Token 本地启发式分片；需要 AI 摘要可传 `generate_summaries=True`）。
-   - 初始化完成后，即可使用 `ask_module` / `ask_modules_parallel` 开展跨模块调查，使用 `grep_search` 精确定位文本，使用 Serena 的 `activate_project` 与符号工具追踪定义和引用。
+2. **初始化与全仓专家启停管理**：
+   - 作为全局插件，日常聊天、通用问答、非代码目录与小规模单文件任务不会触发扫描或调用外部模型；`list_modules` 与 `route_modules` 仅作只读检查，`ask_module` / `ask_modules_parallel` 仅对处于 `running` 态的工作区放行。
+   - **一步启动全仓专家**：调用 `start_workspace(workspace_path="<repo_root>")`（或在网页管理面板 **Shards** 页点击「启动专家」）。若仓库尚未初始化，将自动先执行本地启发式分片与路由索引构建，再上线全仓专家；如需启动时并发预热模块缓存，可传 `warmup=True`。
+   - **独立建档与重建基线**：调用 `init_workspace(workspace_path="<repo_root>")` 仅构建、预览（`preview=True`）或刷新（`refresh=True`）静态分片基线（新初始化仓库默认保持 `stopped` 态待显式启动，刷新已运行仓库则保持 `running` 态；需要 AI 摘要可传 `generate_summaries=True`）。
+   - **停机释放资源**：切换项目或结束开发时，调用 `stop_workspace(workspace_path="<repo_root>")`（或 `all_workspaces=True`）或在面板点击「停止专家」，即可暂停该仓库的自适应保活并立即关闭常驻 `agy` 热管道，同时保留分片基线、快照与统计数据；停机期间本地 `grep_search`、`list_modules`、`route_modules` 仍可只读使用。
 
 3. **预热 Serena 缓存（可选）**：
    ```powershell
@@ -53,8 +54,10 @@ codescope/
 
 | 工具名 | 用途 |
 | :--- | :--- |
-| `init_workspace` | 显式扫描代码仓库、构建/刷新模块分片、基线快照并预热本地路由索引（默认本地启发式摘要，可选后台异步 LLM 摘要；拒绝系统/个人根目录） |
-| `list_modules` | 只读查看仓库模块通讯录、目录规则、Token 水位与模块摘要；模块数 `> 20` 时自动按顶层业务域两级折叠，支持 `domain` 筛选与 `detailed=True` 展开 |
+| `init_workspace` | 显式扫描代码仓库、构建/预览/刷新静态模块分片基线与本地路由索引（新建工作区默认保持 `stopped` 态，可选后台异步 LLM 摘要；拒绝系统/个人根目录） |
+| `start_workspace` | 激活整仓所有模块专家进入 `running` 态（若仓库尚未初始化则自动先执行本地静态初始化，可选 `warmup=True` 并发预热非测试模块） |
+| `stop_workspace` | 停止单个仓库（或传 `all_workspaces=True` 停止全部仓库）的模块专家，立即暂停自适应保活并关闭常驻 `agy` 热管道，保留分片、快照与历史遥测 |
+| `list_modules` | 只读查看仓库模块通讯录、运行态（`running` / `stopped` 与活跃热管道数）、目录规则、Token 水位与模块摘要；模块数 `> 20` 时自动按顶层业务域两级折叠 |
 | `route_modules` | 纯本地 BM25F 模块路由器，实时对账工作区增删改移并在毫秒级返回 Top-K 候选模块、命中词与核心文件/符号锚点（默认排除测试分片，支持测试意图自动识别或 `include_tests=True`） |
 | `ask_module` | 向单个模块专家发起无状态提问，返回带文件与符号证据及跨模块线索的回答 |
 | `ask_modules_parallel` | 在受控并发下同时向多个模块专家提问，默认启用 `NOT_IN_MODULE` 门控裁剪无关回复并在顶部输出紧凑排除摘要 |

@@ -1499,11 +1499,13 @@
     };
 
     const SLEEP_LABELS = {
+      workspace_stopped: '工作区已停',
       global_sleep: '全局休眠',
       expert_idle_sleep: '专家超时休眠',
       max_refreshes: '达保活上限休眠',
       paused_after_miss: '失效后暂停',
     };
+    const pendingWsOps = new Map();
 
     const esc = v => String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     const fmtNum = n => Number(n || 0).toLocaleString('en-US');
@@ -2028,19 +2030,42 @@
 
       const sharedFiles = info.shared_base_files || [];
       const wsMode = info.update_mode || 'cold_hot';
+      const isRunning = info.runtime_status === 'running';
+      const warmWorkers = Number(info.warm_workers || 0);
+      const runtimeBadge = isRunning
+        ? `<span class="pill pill-green">专家运行中${warmWorkers ? ` · ${warmWorkers} 热管道` : ''}</span>`
+        : '<span class="pill pill-muted">专家已停止</span>';
       const modeBadge = wsMode === 'diff_overlay'
         ? `<span class="pill pill-green">${info.has_git_baseline ? '冻结基线 + Git Diff' : '冻结基线 + 快照 Diff'}</span>`
         : (wsMode === 'pending_snapshot'
             ? '<span class="pill pill-orange">待重建基线（点右上角启用 Diff）</span>'
             : '<span class="pill pill-muted">冷热迁移模式</span>');
+      const pendingOp = pendingWsOps.get(info.workspace_path) || '';
+      let actionControls = '';
+      if (pendingOp === 'starting') {
+        actionControls = '<button class="sm primary" id="btn-ws-start" type="button" disabled>启动中...</button><button class="sm subtle" id="btn-ws-start-warm" type="button" disabled>启动并预热</button>';
+      } else if (pendingOp === 'warming') {
+        actionControls = '<button class="sm primary" id="btn-ws-start" type="button" disabled>启动专家</button><button class="sm subtle" id="btn-ws-start-warm" type="button" disabled>预热中...</button>';
+      } else if (pendingOp === 'stopping') {
+        actionControls = '<button class="sm subtle" id="btn-ws-stop" type="button" disabled>停止中...</button>';
+      } else if (info.missing_on_disk) {
+        actionControls = '<span class="pill pill-red">目录不存在</span>'
+          + (isRunning ? '<button class="sm subtle" id="btn-ws-stop" type="button">停止专家</button>' : '');
+      } else if (isRunning) {
+        actionControls = '<button class="sm subtle" id="btn-ws-stop" type="button">停止专家</button>';
+      } else {
+        actionControls = '<button class="sm primary" id="btn-ws-start" type="button">启动专家</button><button class="sm subtle" id="btn-ws-start-warm" type="button">启动并预热</button>';
+      }
       meta.style.display = 'block';
       meta.innerHTML = `
-        <div class="row" style="justify-content:space-between;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
           <div>
-            <div class="row" style="gap:8px;"><span class="mono" style="font-weight:600;font-size:13.5px;">${esc(info.workspace_path)}</span>${modeBadge}</div>
+            <div class="row" style="gap:8px;flex-wrap:wrap;"><span class="mono" style="font-weight:600;font-size:13.5px;">${esc(info.workspace_path)}</span>${runtimeBadge}${modeBadge}</div>
             <div class="muted">基线 ${esc(fmtLocal(info.created_at))} · ${fmtNum(info.total_files)} 文件 · ${fmtCompact(info.total_tokens)} tok · 目标 ${fmtCompact(info.target_tokens)} / 上限 ${fmtCompact(info.max_tokens)}</div>
           </div>
-          ${info.missing_on_disk ? '<span class="pill pill-red">目录不存在</span>' : ''}
+          <div class="row" style="gap:8px;">
+            ${actionControls}
+          </div>
         </div>
         ${sharedFiles.length ? `
           <details style="margin-top:10px;border-top:1px solid var(--hairline);padding-top:8px;">
@@ -2049,6 +2074,9 @@
           </details>
         ` : ''}
       `;
+      document.getElementById('btn-ws-start')?.addEventListener('click', () => startWorkspace(info.workspace_path, false));
+      document.getElementById('btn-ws-start-warm')?.addEventListener('click', () => startWorkspace(info.workspace_path, true));
+      document.getElementById('btn-ws-stop')?.addEventListener('click', () => stopWorkspace(info.workspace_path));
 
       grid.innerHTML = (info.shards || []).map(sh => {
         const cap = Math.max(sh.max_tokens || info.max_tokens || 260000, sh.total_tokens || 1, 1);
@@ -2538,6 +2566,66 @@
           },
         ],
       });
+    }
+
+    async function startWorkspace(wsPath, warmup = false) {
+      if (pendingWsOps.has(wsPath)) return;
+      pendingWsOps.set(wsPath, warmup ? 'warming' : 'starting');
+      if (state.data) renderShards(state.data);
+      try {
+        const r = await fetch('/api/workspaces/start', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ workspace_path: wsPath, warmup }),
+        });
+        const d = await r.json();
+        if (!d.ok) {
+          toast(d.error || '启动失败');
+          return;
+        }
+        if (warmup) {
+          if (d.warmup_skipped_reason === 'backend_not_configured') {
+            toast('全仓专家已启动（未配置模型后端，已跳过预热）');
+          } else if (d.warmup_skipped_reason === 'no_matching_shards') {
+            toast('全仓专家已启动（无非测试分片可预热）');
+          } else if (d.warmup_skipped_reason === 'stopped_during_warmup') {
+            toast(`预热中途已停止（已完成 ${d.warmed_count} 个模块）`);
+          } else if (d.failed_count > 0) {
+            toast(`已启动并预热 ${d.warmed_count} 个模块（${d.failed_count} 个失败）`);
+          } else {
+            toast(`专家已启动并预热 ${d.warmed_count} 个模块`);
+          }
+        } else {
+          toast(`全仓专家已启动（${d.shard_count} 模块）`);
+        }
+      } catch (e) {
+        toast(`启动失败: ${e.message}`);
+      } finally {
+        pendingWsOps.delete(wsPath);
+        await fetchState();
+      }
+    }
+
+    async function stopWorkspace(wsPath) {
+      if (pendingWsOps.has(wsPath)) return;
+      pendingWsOps.set(wsPath, 'stopping');
+      if (state.data) renderShards(state.data);
+      try {
+        const r = await fetch('/api/workspaces/stop', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ workspace_path: wsPath }),
+        });
+        const d = await r.json();
+        if (!d.ok) {
+          toast(d.error || '停止失败');
+          return;
+        }
+        toast(`专家已停止（关闭 ${d.closed_workers || 0} 条热管道）`);
+      } catch (e) {
+        toast(`停止失败: ${e.message}`);
+      } finally {
+        pendingWsOps.delete(wsPath);
+        await fetchState();
+      }
     }
 
     async function refreshShards() {

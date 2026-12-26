@@ -20,6 +20,11 @@ from codescope.agy_backend import get_default_agy_pool
 from codescope.config import load_config
 from codescope.grep_engine import grep_search as run_grep_search
 from codescope.keepalive import KeepAliveManager
+from codescope.lifecycle import (
+    check_unsafe_init_root,
+    start_workspace_lifecycle,
+    stop_workspace_lifecycle,
+)
 from codescope.llm_client import (
     ask_module_async,
     ask_modules_parallel_async,
@@ -29,7 +34,13 @@ from codescope.llm_client import (
 from codescope.prompt_builder import get_git_dirty_files, inspect_workspace_shards
 from codescope.router import RouteResult, route_workspace_modules, sync_repo_index
 from codescope.scanner import ScanResult, scan_workspace
-from codescope.sharder import ShardPlan, build_shard_plan, ensure_shard_plan, load_shard_plan, save_shard_plan
+from codescope.sharder import (
+    ShardPlan,
+    build_shard_plan,
+    ensure_shard_plan,
+    load_shard_plan,
+    save_shard_plan,
+)
 from codescope.snapshot import (
     ensure_baseline_snapshot,
     load_baseline_snapshot,
@@ -38,6 +49,7 @@ from codescope.snapshot import (
 )
 from codescope.telemetry import RequestTelemetry, TelemetryStore
 from codescope.web_dashboard import DashboardServerManager
+from codescope.workspace_state import STATUS_RUNNING, STATUS_STOPPED, WorkspaceStateStore
 
 # CRITICAL: route all logging strictly to stderr so stdout stays 100% pure MCP JSON-RPC frames.
 logging.basicConfig(
@@ -51,10 +63,6 @@ _SERENA_HINT = (
     "提示：仅在需要跨文件符号定义、全量引用或重构时再按需调用 codescope_lsp (Serena) 并执行 "
     "`activate_project(project=<workspace_root>)`（初始化分片阶段无需预激活）；若首次冷启动拉取较慢，"
     "可在终端运行 `uvx --from git+https://github.com/oraios/serena serena --help` 预热缓存。"
-)
-
-_BLOCKED_HOME_SUBDIRS: frozenset[str] = frozenset(
-    {"desktop", "downloads", "documents", "pictures", "videos", "music", "appdata"}
 )
 
 _DOMAIN_CONTAINER_DIRS: frozenset[str] = frozenset(
@@ -176,28 +184,20 @@ def _format_route_result(workspace_root: Path, result: RouteResult) -> str:
     return "\n".join(lines)
 
 
-def _check_unsafe_init_root(ws_root: Path) -> str | None:
-    """Return a refusal reason if ws_root is a filesystem root or personal non-project folder."""
-    if ws_root.parent == ws_root:
-        return f"目标路径 `{ws_root}` 是磁盘/系统根目录，已拒绝自动扫描与分片。"
-    try:
-        home = Path.home().resolve()
-    except Exception:
-        home = None
-    if home is not None:
-        if ws_root == home:
-            return f"目标路径 `{ws_root}` 是用户主目录，已拒绝自动扫描与分片。"
-        if ws_root.parent == home and ws_root.name.lower() in _BLOCKED_HOME_SUBDIRS:
-            return f"目标路径 `{ws_root}` 属于个人通用目录，已拒绝自动扫描与分片。"
-    return None
-
-
 def _format_uninitialized_notice(ws_root: Path, *, action: str) -> str:
     return (
         f"工作区 `{ws_root}` 尚未初始化 CodeScope 模块分片（{action}已跳过扫描与外部模型调用）。\n"
-        f"- 若确需在该代码仓库启用模块专家，请通过 `codescope-init` 技能或显式调用 "
-        f"`init_workspace(workspace_path=\"{ws_root}\")` 完成初始化。\n"
+        f"- 若需直接启用该仓库的全部模块专家，请调用 `start_workspace(workspace_path=\"{ws_root}\")`（会自动完成零费用初始化并上线）；"
+        f"若仅需建档/预览分片，请调用 `init_workspace(workspace_path=\"{ws_root}\")`。\n"
         f"- 若为日常聊天、通用问答或小规模单文件任务，无需初始化，直接回答或使用轻量文件读取/`grep_search` 即可。"
+    )
+
+
+def _format_stopped_notice(ws_root: Path, *, action: str) -> str:
+    return (
+        f"工作区 `{ws_root}` 的模块专家当前处于已停止状态（`stopped`），{action}已拦截（未发起外部模型调用）。\n"
+        f"- 请先调用 `start_workspace(workspace_path=\"{ws_root}\")`（或在本地管理面板点击「启动专家」）以启用全仓专家。\n"
+        f"- 停机期间，本地零费用的 `grep_search`、`list_modules` 与 `route_modules` 仍可正常只读使用。"
     )
 
 
@@ -277,6 +277,8 @@ def _format_module_directory(
     domain: str | None = None,
     detailed: bool = False,
     collapse_threshold: int = 20,
+    runtime_status: str = "",
+    warm_workers: int = 0,
 ) -> str:
     if preview:
         status_note = "预览模式（未写入基线）"
@@ -296,9 +298,16 @@ def _format_module_directory(
         display_rows = [row for row in shard_rows if _row_matches_domain(row, norm_domain)]
         domain_note = f" | 当前筛选域：`{norm_domain}`（命中 {len(display_rows)}/{len(shard_rows)} 个模块）"
 
+    runtime_note = ""
+    if runtime_status == STATUS_RUNNING:
+        pipes = f" · 活跃热管道 {warm_workers} 条" if warm_workers > 0 else ""
+        runtime_note = f" · 专家运行态：`running`（运行中{pipes}）"
+    elif runtime_status == STATUS_STOPPED:
+        runtime_note = " · 专家运行态：`stopped`（已停止，需调用 `start_workspace` 启动后再提问）"
+
     lines = [
         f"# CodeScope 模块通讯录 — `{workspace_root}`",
-        f"- 状态：{status_note}（基线时间：`{plan_created_at}` · 更新模式：`{mode_label}`）",
+        f"- 状态：{status_note}（基线时间：`{plan_created_at}` · 更新模式：`{mode_label}`{runtime_note}）",
         f"- 模块总数：{len(shard_rows)} | 共享底座文件数：{len(shared_base_files)}{domain_note}",
     ]
     if summaries_updated:
@@ -402,6 +411,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
     telemetry = TelemetryStore(data_dir=resolved_data_dir)
     keepalive_mgr = KeepAliveManager(data_dir=resolved_data_dir)
     dashboard_mgr = DashboardServerManager(data_dir=resolved_data_dir)
+    ws_state = WorkspaceStateStore(data_dir=resolved_data_dir)
     summary_tasks: dict[str, asyncio.Task[None]] = {}
 
     def _schedule_background_summaries(ws_root: Path, plan: ShardPlan, scan: ScanResult, cfg: Any) -> int:
@@ -461,8 +471,10 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             "Do NOT invoke CodeScope tools for casual chat, general Q&A, or non-code directories. "
             "In any code repository, `grep_search` (local ripgrep, zero LLM cost) and `codescope_lsp` (Serena, on-demand) "
             "work directly without `init_workspace`. "
-            "`init_workspace` (or the `codescope-init` skill) is ONLY required before calling `route_modules`/`ask_module`/`ask_modules_parallel`; "
-            "`list_modules` and `route_modules` are strictly read-only on uninitialized repos and never auto-initialize. "
+            "`init_workspace` builds static shard baselines and leaves experts `stopped` until explicitly started; "
+            "`start_workspace` activates all experts for a repository (auto-running zero-cost `init` if not initialized yet, "
+            "with optional `warmup=True`), and `stop_workspace` halts keep-alive probes and closes warm `agy` pipes while preserving state. "
+            "`list_modules` and `route_modules` are strictly read-only on uninitialized or stopped repos. "
             "On large repositories (> 8 modules) or when ownership is unclear, call `route_modules` with bilingual/code keywords first "
             "to shortlist Top 3-5 modules locally (~10ms), then query them with `ask_modules_parallel` (which auto-filters NOT_IN_MODULE). "
             "Always verify target source files directly before editing. "
@@ -493,7 +505,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         """
         ws_root = Path(workspace_path).expanduser().resolve()
         if not force:
-            refusal = _check_unsafe_init_root(ws_root)
+            refusal = check_unsafe_init_root(ws_root)
             if refusal:
                 return f"{refusal}如确需扫描该目录，请在明确知晓风险后传入 `force=True`。"
 
@@ -540,6 +552,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         )
         # Pre-warm local BM25F router index (reuses snapshot in-memory text with near-zero extra disk IO)
         sync_repo_index(ws_root, scan, data_dir=resolved_data_dir, snapshot=snapshot)
+        effective_status = ws_state.ensure_default_stopped(ws_root)
+        warm_workers = get_default_agy_pool().count_workspace_workers(ws_root, data_dir=resolved_data_dir)
         shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
         dir_breakdown = _format_dir_breakdown(scan, shard_rows, force=False)
         output = _format_module_directory(
@@ -552,6 +566,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             summaries_updated=summaries_updated,
             summaries_async_count=summaries_async_count,
             dir_breakdown=dir_breakdown,
+            runtime_status=effective_status,
+            warm_workers=warm_workers,
         )
         if len(scan.files) < 10 and scan.total_tokens < 20_000:
             output += (
@@ -559,6 +575,109 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
                 "日常局部排查也可直接读取文件或调用 `grep_search`，无需频繁调用外部模块专家。"
             )
         return output
+
+    @mcp.tool()
+    async def start_workspace(
+        workspace_path: str,
+        warmup: bool = False,
+        include_tests: bool = False,
+        force: bool = False,
+    ) -> str:
+        """Activate all module experts for a code repository (enabling expert queries and adaptive keep-alive).
+
+        If the repository has not been initialized yet, automatically runs a zero-token local `init` first
+        (building shard baselines, frozen snapshots, and the local BM25F router index) before switching status
+        to `running`. Pass `warmup=True` to pre-warm non-test module experts concurrently (or include test shards
+        with `include_tests=True`). Refuses filesystem roots and personal home folders unless `force=True`.
+        """
+        try:
+            res = await start_workspace_lifecycle(
+                workspace_path,
+                data_dir=resolved_data_dir,
+                warmup=warmup,
+                include_tests=include_tests,
+                force=force,
+                telemetry=telemetry,
+                keepalive_mgr=keepalive_mgr,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            return str(exc)
+
+        warmup_line = ""
+        if warmup:
+            if res.warmup_skipped_reason == "backend_not_configured":
+                warmup_line = "- 预热：已跳过（后端模型尚未配置）"
+            elif res.warmup_skipped_reason == "no_matching_shards":
+                warmup_line = "- 预热：已跳过（无符合条件的非测试模块分片；如需预热测试分片请传 `include_tests=True`）"
+            elif res.warmup_skipped_reason == "stopped_during_warmup":
+                warmup_line = f"- 预热：中途收到停机指令已中止（已完成 {res.warmed_count} 个专家）"
+            else:
+                total_w = res.warmed_count + res.failed_count
+                warmup_line = f"- 预热完成：成功 {res.warmed_count}/{total_w} 个专家"
+                if res.failed_modules:
+                    err_ids = ", ".join(f"`{m}`" for m in res.failed_modules)
+                    warmup_line += f"（失败：{err_ids}）"
+
+        title = (
+            f"# CodeScope 专家已启动 — `{res.workspace_path}`"
+            if res.runtime_status == STATUS_RUNNING
+            else f"# CodeScope 专家启动已中止（当前已停止） — `{res.workspace_path}`"
+        )
+        lines = [
+            title,
+            f"- 运行态：`{res.runtime_status}`（全仓共 {res.shard_count} 个模块专家，活跃热管道 {res.warm_workers} 条）",
+            f"- 初始化状态：{'已自动执行本地初始化并上线' if res.auto_initialized else '复用已有分片基线并上线'}",
+            f"- 后端配置：`{res.provider}` / `{res.model}` · 自适应保活：{'开启' if res.keepalive_enabled else '关闭'}",
+        ]
+        if warmup_line:
+            lines.append(warmup_line)
+        if dashboard_mgr.url:
+            lines.append(f"- 本地管理面板：{dashboard_mgr.url}")
+        lines.append("- 下一步：可直接调用 `route_modules` / `ask_module` / `ask_modules_parallel`；结束开发或切换项目时调用 `stop_workspace` 停保活并释放热管道。")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    async def stop_workspace(
+        workspace_path: str | None = None,
+        all_workspaces: bool = False,
+    ) -> str:
+        """Stop all module experts for a repository (or all repositories when `all_workspaces=True`).
+
+        Immediately pauses adaptive keep-alive probes and closes live warm `agy` subprocess pipes to reclaim
+        memory and prevent idle quota burn, while preserving shard plans, snapshots, router indexes, and telemetry.
+        """
+        try:
+            res = await stop_workspace_lifecycle(
+                workspace_path,
+                all_workspaces=all_workspaces,
+                data_dir=resolved_data_dir,
+            )
+        except ValueError as exc:
+            return str(exc)
+
+        if res.all_workspaces:
+            return (
+                "# CodeScope 已停止全部工作区专家\n"
+                f"- 停机工作区数：{len(res.stopped_workspaces)}\n"
+                f"- 已关闭常驻热管道：{res.closed_workers} 条\n"
+                "- 后台自适应保活已全部暂停；分片基线、快照与历史日志均已保留，随时可调用 `start_workspace` 恢复。\n"
+                "- 停机期间，本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 仍可正常使用。"
+            )
+
+        if res.ignored_untracked:
+            return (
+                f"工作区 `{Path(str(workspace_path)).expanduser().resolve()}` 不存在且未建立 CodeScope 记录，"
+                f"已跳过状态写入（关闭匹配热管道 {res.closed_workers} 条）。"
+            )
+
+        ws_label = res.stopped_workspaces[0] if res.stopped_workspaces else str(workspace_path)
+        return (
+            f"# CodeScope 专家已停止 — `{ws_label}`\n"
+            "- 运行态：`stopped`（已拦截该仓库后续专家提问并暂停后台保活探针）\n"
+            f"- 已关闭常驻热管道：{res.closed_workers} 条\n"
+            "- 分片基线、冻结快照、本地路由索引与历史统计均已保留；再次开发时调用 `start_workspace` 即可秒级恢复。\n"
+            "- 停机期间，本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 仍可正常使用。"
+        )
 
     @mcp.tool()
     async def list_modules(
@@ -600,6 +719,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             rebuilt=False,
             domain=domain,
             detailed=detailed,
+            runtime_status=ws_state.get_status(ws_root),
+            warm_workers=get_default_agy_pool().count_workspace_workers(ws_root, data_dir=resolved_data_dir),
         )
 
     @mcp.tool()
@@ -658,13 +779,15 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
     ) -> str:
         """Ask a stateless long-context module expert a focused architecture or codebase investigation question.
 
-        Requires the workspace to be initialized first via `init_workspace` (or the `codescope-init` skill);
-        never auto-shards uninitialized directories.
+        Requires the workspace to be initialized and started (`running`) via `start_workspace`;
+        never auto-shards uninitialized directories or invokes models for `stopped` workspaces.
         """
         ws_root = Path(workspace_path).expanduser().resolve()
         plan = load_shard_plan(ws_root, data_dir=resolved_data_dir)
         if plan is None:
             return _format_uninitialized_notice(ws_root, action="模块专家问答")
+        if not ws_state.is_running(ws_root):
+            return _format_stopped_notice(ws_root, action="模块专家问答")
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
         existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
@@ -713,7 +836,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         Each item in `queries` must be `{"module_id": "<id>", "question": "<question>"}`.
         With `filter_irrelevant=True` (default), modules without relevant code reply `NOT_IN_MODULE` and are pruned
         before returning, saving output tokens and main-context budget without breaking Layer 1-3 prefix caches.
-        Requires prior initialization via `init_workspace` (or the `codescope-init` skill).
+        Requires the workspace to be initialized and started (`running`) via `start_workspace`.
         """
         if not queries:
             return "No queries provided. Pass a non-empty list of {'module_id': ..., 'question': ...} items."
@@ -722,6 +845,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         plan = load_shard_plan(ws_root, data_dir=resolved_data_dir)
         if plan is None:
             return _format_uninitialized_notice(ws_root, action="并行模块调查")
+        if not ws_state.is_running(ws_root):
+            return _format_stopped_notice(ws_root, action="并行模块调查")
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
         existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)

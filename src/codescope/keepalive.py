@@ -34,14 +34,13 @@ from codescope.prompt_builder import get_git_dirty_files
 from codescope.sharder import ensure_shard_plan
 from codescope.snapshot import prepare_workspace_context
 from codescope.telemetry import TelemetryStore
+from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore, normalize_workspace_key
 
 logger = logging.getLogger("codescope.keepalive")
 
 ProbeFn = Callable[[str, str, CodeScopeConfig, TelemetryStore], Awaitable[ExpertAnswer]]
 
-
-def _norm_ws(path: str | Path) -> str:
-    return os.path.normcase(str(Path(path).expanduser().resolve())).replace("\\", "/").rstrip("/")
+_norm_ws = normalize_workspace_key
 
 
 def make_provider_key(base_url: str, model: str) -> str:
@@ -209,17 +208,36 @@ class KeepAliveManager:
                     exp.refreshes_since_real_ask = 0
             self._save_state_locked()
 
+    def remove_workspace(self, workspace_path: str | Path) -> int:
+        """Remove all tracked experts belonging to `workspace_path` from keepalive_state.json."""
+        target = _norm_ws(workspace_path)
+        with self._lock:
+            self._load_state()
+            to_remove = [k for k, exp in self.experts.items() if _norm_ws(exp.workspace_path) == target]
+            for k in to_remove:
+                self.experts.pop(k, None)
+            if to_remove:
+                self._save_state_locked()
+            return len(to_remove)
+
     def _is_global_sleeping_locked(self, now: float, cfg: CodeScopeConfig) -> bool:
         if self.global_last_real_ask_at <= 0:
             return True
         return (now - self.global_last_real_ask_at) >= cfg.keepalive.global_idle_sleep_minutes * 60.0
+
+    def _load_running_workspaces(self) -> set[str]:
+        return WorkspaceStateStore.list_status_keys_if_exists(self.data_dir, STATUS_RUNNING) or set()
 
     def _expert_sleep_reason_locked(
         self,
         exp: TrackedExpertState,
         now: float,
         cfg: CodeScopeConfig,
+        *,
+        running_workspaces: set[str] | None = None,
     ) -> str | None:
+        if running_workspaces is not None and _norm_ws(exp.workspace_path) not in running_workspaces:
+            return "workspace_stopped"
         if exp.paused_after_miss:
             return "paused_after_miss"
         if exp.refreshes_since_real_ask >= cfg.keepalive.max_refreshes_per_expert:
@@ -240,10 +258,12 @@ class KeepAliveManager:
         if provider.mode == "disabled_low_ttl":
             return None
 
+        running_ws = self._load_running_workspaces()
         active = [
             e
             for e in self.experts.values()
-            if e.provider_key == pkey and self._expert_sleep_reason_locked(e, now, cfg) is None
+            if e.provider_key == pkey
+            and self._expert_sleep_reason_locked(e, now, cfg, running_workspaces=running_ws) is None
         ]
         if not active:
             return None
@@ -325,11 +345,14 @@ class KeepAliveManager:
                 else:
                     # Initial interval (e.g. 30m) missed: pause all other older experts immediately!
                     next_down = old_min - cfg.keepalive.step_down_minutes
+                    running_ws = self._load_running_workspaces()
                     newest_other = None
                     other_active = [
                         e
                         for e in self.experts.values()
-                        if e.provider_key == exp.provider_key and e.expert_key != exp.expert_key
+                        if e.provider_key == exp.provider_key
+                        and e.expert_key != exp.expert_key
+                        and _norm_ws(e.workspace_path) in running_ws
                     ]
                     if other_active:
                         newest_other = max(other_active, key=lambda e: e.last_real_ask_at)
@@ -503,9 +526,10 @@ class KeepAliveManager:
                 else None
             )
 
+            running_ws = self._load_running_workspaces()
             experts_out: list[dict[str, Any]] = []
             for e in sorted(self.experts.values(), key=lambda x: -x.last_real_ask_at):
-                sleep_reason = self._expert_sleep_reason_locked(e, now, active_cfg)
+                sleep_reason = self._expert_sleep_reason_locked(e, now, active_cfg, running_workspaces=running_ws)
                 if global_sleeping and sleep_reason is None:
                     sleep_reason = "global_sleep"
                 idle_min = max(0.0, round((now - e.last_activity_at) / 60.0, 1))

@@ -22,15 +22,15 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
 
 ## 二、标准调查工作流
 
-### 1. 首次启动与查看模块通讯录
+### 1. 生命周期管理、初始化与查看模块通讯录
 - **防打扰机制**：作为全局插件，日常聊天、通用问答、非代码目录和小规模单文件任务不会触发分片或外部专家调用。
-- **只读探测状态与大仓分层通讯录**：调用 `list_modules(workspace_path="<repo_root>", domain=None, detailed=False)` 仅执行只读检查（若仓库尚未初始化，不会扫描目录，也不会创建分片或消耗 Token）。当模块数 `> 20` 且未指定 `domain` / `detailed=True` 时，自动按顶层业务域两级折叠；可传 `domain="src/payment"` 展开单个域，或传 `detailed=True` 查看完整明细表。
-- **显式初始化（推荐使用 `codescope-init` 技能）**：首次为中大型代码仓库启用模块专家时，使用 `codescope-init` 技能或显式调用：
-  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`（默认零费用本地启发式分片，秒级完成，并同步预热本地路由索引）。
-  - 如需同时生成中文业务摘要，传 `generate_summaries=True`（默认**后台异步生成并自动写回基线**，不阻塞初始化返回；仅在明确需等待完成时传 `wait_for_summaries=True`）。
-  - 如需在不写入基线的前提下预览拆分方案与子目录 Token 分布，可传 `preview=True`。
-- 分片元数据与本地路由索引均存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/`（`shards.json`、`baseline_snapshot.json.gz`、`module_index.json.gz`），保持目标仓库目录整洁。
-- `route_modules` / `ask_module` / `ask_modules_parallel` 要求目标仓库已完成初始化，避免在未初始化目录上误扫描或误发外部模型请求。
+- **只读探测状态与大仓分层通讯录**：调用 `list_modules(workspace_path="<repo_root>", domain=None, detailed=False)` 仅执行只读检查（同时展示当前专家运行态 `running` / `stopped` 与活跃热管道数）。当模块数 `> 20` 且未指定 `domain` / `detailed=True` 时，自动按顶层业务域两级折叠；可传 `domain="src/payment"` 展开单个域，或传 `detailed=True` 查看完整明细表。
+- **静态建档与全仓专家启停（推荐使用 `codescope-init` 技能）**：
+  - `start_workspace(workspace_path="<repo_root>", warmup=False)`：一键启用整仓模块专家进入 `running` 态；若仓库尚未初始化则自动先执行本地静态分片、快照与路由索引构建；可选传 `warmup=True` 启动时并发预热非测试模块专家。
+  - `init_workspace(workspace_path="<repo_root>", refresh=False, generate_summaries=False)`：显式构建、预览（`preview=True`）或重建（`refresh=True`）分片基线与本地路由索引；新建工作区默认保持 `stopped` 态待显式启动（刷新已运行工作区时保留 `running` 态）。如需同时生成中文业务摘要，传 `generate_summaries=True`（默认后台异步写回基线）。
+  - `stop_workspace(workspace_path="<repo_root>")`（或 `all_workspaces=True`）：立即停止整仓专家，拦截后续外部模型问答、暂停后台自适应保活并关闭常驻 `agy` 热管道释放内存，同时完整保留分片基线、冻结快照、路由索引与遥测记录。
+- 分片元数据与本地路由索引均存储在 `${PLUGIN_ROOT}/data/state/<repo-hash>/`（`shards.json`、`baseline_snapshot.json.gz`、`module_index.json.gz`），运行态存储在 `${PLUGIN_ROOT}/data/workspace_runtime.db`，保持目标仓库目录整洁。
+- `route_modules` 与 `list_modules` 在工作区已初始化后随时可只读使用（包括 `stopped` 态）；`ask_module` / `ask_modules_parallel` 要求目标仓库已初始化且处于 `running` 态。
 
 ### 2. 本地路由粗筛与并发多模块调查
 - 单点业务调查：调用 `ask_module(workspace_path, module_id, question, enable_rg=True)`。
@@ -57,7 +57,7 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
 - 面板支持四项核心操作：
   1. **Overview**：总 Token 消耗、综合前缀缓存命中率、估算费用与缓存节省、平均/P95 耗时及各模块柱状分布。
   2. **Requests**：查看 `assemble_ms / llm_ms / rg_ms / total_ms` 分阶段耗时、内部 `rg` 工具轮数、单次缓存命中率，展开查看冷区/共享底座/热区 Token 构成与报错信息。
-  3. **Shards**：检查各工作区模块分片的目录 glob、三段冷热水位条与超限告警，并支持一键重建分片基线（重新收敛热区回冷区以提升前缀缓存命中）。
+  3. **Shards**：检查各工作区模块分片的目录 glob、三段冷热水位条、专家运行态（`running` / `stopped` 与活跃热管道数）与超限告警，支持一键启动专家、启动并预热、停止专家以及重建分片基线。
   4. **Settings**：热修改 API 地址/密钥/模型、分片目标与上限 Token、并发数、计费单价与面板端口，并支持 `Ping` 测试连通性与清空统计日志。
 
 ## 四、单仓库配置覆盖（`.codescope.json`）
