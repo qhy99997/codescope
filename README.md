@@ -25,7 +25,9 @@ codescope/
 ├── rules/AGENTS.md             # 全局防打扰边界、工具路由与源码核实规范
 ├── skills/
 │   ├── codescope/SKILL.md      # 详细调查工作流说明
-│   └── codescope-init/SKILL.md # 显式启动与仓库首次分片初始化技能
+│   ├── codescope-init/SKILL.md # 仓库分片初始化、预览与基线重建技能
+│   ├── codescope-start/SKILL.md# 一键启动当前或指定仓库专家（/codescope-start）
+│   └── codescope-stop/SKILL.md # 一键停止当前或全部仓库专家（/codescope-stop）
 ├── src/codescope/              # MCP 服务端、分片引擎、遥测与独立面板源码
 ├── tests/                      # 单元与端到端测试套件
 └── data/                       # 运行态配置、分片状态与 SQLite 统计库（自动生成）
