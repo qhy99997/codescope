@@ -49,6 +49,7 @@ from codescope.snapshot import (
     ensure_baseline_snapshot,
     load_baseline_snapshot,
     prepare_workspace_context,
+    snapshot_known_files,
 )
 from codescope.telemetry import RequestTelemetry, TelemetryStore
 
@@ -158,23 +159,33 @@ def _build_shards_payload(data_dir: Path, selected_workspace: str | None) -> tup
         if ws_path.is_dir():
             try:
                 ws_cfg = load_config(data_dir=data_dir, workspace_path=ws_path, apply_env=True)
-                scan = scan_workspace(ws_path, ignore_globs=ws_cfg.scanner.ignore_globs)
+                existing_snap = load_baseline_snapshot(ws_path, data_dir=data_dir)
+                scan = scan_workspace(
+                    ws_path,
+                    ignore_globs=ws_cfg.scanner.ignore_globs,
+                    known_files=snapshot_known_files(existing_snap),
+                )
                 snapshot = (
-                    load_baseline_snapshot(ws_path, data_dir=data_dir)
-                    if ws_cfg.context.update_mode == "diff_overlay"
+                    existing_snap
+                    if (ws_cfg.context.update_mode == "diff_overlay" and existing_snap is not None and existing_snap.baseline_mtime_ns == plan.baseline_mtime_ns)
                     else None
                 )
-                if snapshot is not None and snapshot.baseline_mtime_ns != plan.baseline_mtime_ns:
-                    snapshot = None
                 shard_rows = inspect_workspace_shards(
                     plan, scan, context_cfg=ws_cfg.context, snapshot=snapshot
+                )
+                effective_mode = (
+                    "cold_hot"
+                    if ws_cfg.context.update_mode != "diff_overlay"
+                    else ("diff_overlay" if snapshot is not None else "pending_snapshot")
                 )
                 shards_by_ws[ws] = {
                     "workspace_path": ws,
                     "repo_hash": plan.repo_hash,
                     "created_at": plan.created_at,
                     "baseline_mtime_ns": plan.baseline_mtime_ns,
-                    "update_mode": "diff_overlay" if snapshot is not None else "cold_hot",
+                    "update_mode": effective_mode,
+                    "configured_update_mode": ws_cfg.context.update_mode,
+                    "snapshot_ready": snapshot is not None,
                     "has_git_baseline": bool(snapshot and snapshot.baseline_git_commit),
                     "target_tokens": plan.target_tokens,
                     "max_tokens": plan.max_tokens,
@@ -523,7 +534,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if summaries_updated:
                     save_shard_plan(plan, data_dir=self.server.data_dir)
             snapshot = (
-                ensure_baseline_snapshot(ws_dir, plan, scan, data_dir=self.server.data_dir, force_rebuild=True)
+                ensure_baseline_snapshot(ws_dir, plan, scan, data_dir=self.server.data_dir, force_rebuild=False)
                 if cfg.context.update_mode == "diff_overlay"
                 else None
             )

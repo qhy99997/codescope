@@ -31,6 +31,7 @@ from codescope.snapshot import (
     ensure_baseline_snapshot,
     load_baseline_snapshot,
     prepare_workspace_context,
+    snapshot_known_files,
 )
 from codescope.telemetry import RequestTelemetry, TelemetryStore
 from codescope.web_dashboard import DashboardServerManager
@@ -340,7 +341,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
                 summaries_async_count = _schedule_background_summaries(ws_root, plan, scan, cfg)
 
         snapshot = (
-            ensure_baseline_snapshot(ws_root, plan, scan, data_dir=resolved_data_dir, force_rebuild=rebuilt)
+            ensure_baseline_snapshot(ws_root, plan, scan, data_dir=resolved_data_dir, force_rebuild=False)
             if cfg.context.update_mode == "diff_overlay"
             else None
         )
@@ -377,14 +378,17 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             return _format_uninitialized_notice(ws_root, action="只读状态检查")
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
-        scan = scan_workspace(ws_root, ignore_globs=cfg.scanner.ignore_globs)
+        existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
+        scan = scan_workspace(
+            ws_root,
+            ignore_globs=cfg.scanner.ignore_globs,
+            known_files=snapshot_known_files(existing_snap),
+        )
         snapshot = (
-            load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
-            if cfg.context.update_mode == "diff_overlay"
+            existing_snap
+            if (cfg.context.update_mode == "diff_overlay" and existing_snap is not None and existing_snap.baseline_mtime_ns == plan.baseline_mtime_ns)
             else None
         )
-        if snapshot is not None and snapshot.baseline_mtime_ns != plan.baseline_mtime_ns:
-            snapshot = None
         shard_rows = inspect_workspace_shards(plan, scan, context_cfg=cfg.context, snapshot=snapshot)
         return _format_module_directory(
             ws_root,
@@ -413,7 +417,12 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             return _format_uninitialized_notice(ws_root, action="模块专家问答")
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
-        scan = scan_workspace(ws_root, ignore_globs=cfg.scanner.ignore_globs)
+        existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
+        scan = scan_workspace(
+            ws_root,
+            ignore_globs=cfg.scanner.ignore_globs,
+            known_files=snapshot_known_files(existing_snap),
+        )
         plan, snapshot, _, rebase_reason = prepare_workspace_context(
             ws_root,
             plan,
@@ -461,7 +470,12 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             return _format_uninitialized_notice(ws_root, action="并行模块调查")
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
-        scan = scan_workspace(ws_root, ignore_globs=cfg.scanner.ignore_globs)
+        existing_snap = load_baseline_snapshot(ws_root, data_dir=resolved_data_dir)
+        scan = scan_workspace(
+            ws_root,
+            ignore_globs=cfg.scanner.ignore_globs,
+            known_files=snapshot_known_files(existing_snap),
+        )
         target_mod_ids = [
             str(q.get("module_id") or "").strip() for q in queries if str(q.get("module_id") or "").strip()
         ]

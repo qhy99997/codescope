@@ -1921,7 +1921,7 @@
                   </div>
                   ${r.cold_tokens + r.shared_base_tokens + r.hot_tokens > 0 ? `
                   <div class="metric-mini">
-                    <div class="muted">三层占比 (Cold / Shared / Hot)</div>
+                    <div class="muted">三层占比 (Cold / Shared / Diff·Hot)</div>
                     <div class="seg-bar" style="margin:6px 0 4px;"><div class="s-cold" style="width:${lC.toFixed(1)}%"></div><div class="s-shared" style="width:${lS.toFixed(1)}%"></div><div class="s-hot" style="width:${lH.toFixed(1)}%"></div></div>
                     <div class="mono" style="font-size:12px;">${fmtCompact(r.cold_tokens)} / ${fmtCompact(r.shared_base_tokens)} / ${fmtCompact(r.hot_tokens)}</div>
                   </div>` : ''}
@@ -1988,10 +1988,12 @@
       }
 
       const sharedFiles = info.shared_base_files || [];
-      const isDiffMode = (info.update_mode || '') === 'diff_overlay';
-      const modeBadge = isDiffMode
+      const wsMode = info.update_mode || 'cold_hot';
+      const modeBadge = wsMode === 'diff_overlay'
         ? `<span class="pill pill-green">${info.has_git_baseline ? '冻结基线 + Git Diff' : '冻结基线 + 快照 Diff'}</span>`
-        : '<span class="pill pill-muted">冷热迁移模式</span>';
+        : (wsMode === 'pending_snapshot'
+            ? '<span class="pill pill-orange">待重建基线（点右上角启用 Diff）</span>'
+            : '<span class="pill pill-muted">冷热迁移模式</span>');
       meta.style.display = 'block';
       meta.innerHTML = `
         <div class="row" style="justify-content:space-between;">

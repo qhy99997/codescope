@@ -634,8 +634,95 @@ def _match_glob_specificity(rel_path: str, pattern: str) -> int:
     return 0
 
 
+class _PoolGlobIndex:
+    """O(1)/O(depth) indexed matcher preserving exact `_match_glob_specificity` semantics."""
+
+    def __init__(self, pool: list[ShardSpec], fallback: ShardSpec) -> None:
+        self.fallback = fallback
+        self.exact: dict[str, tuple[int, ShardSpec]] = {}
+        self.direct_dir: dict[str, tuple[int, ShardSpec]] = {}
+        self.prefix_dir: dict[str, tuple[int, ShardSpec]] = {}
+        self.wildcards: list[tuple[str, int, ShardSpec]] = []
+        self.catchall_star: ShardSpec | None = None
+
+        for shard in pool:
+            for raw_pat in shard.globs:
+                pat = raw_pat.replace("\\", "/")
+                if pat == "**":
+                    if self.catchall_star is None:
+                        self.catchall_star = shard
+                elif pat == "*":
+                    score = 50_000
+                    prev = self.direct_dir.get("")
+                    if prev is None or score > prev[0]:
+                        self.direct_dir[""] = (score, shard)
+                elif pat.endswith("/**"):
+                    prefix = pat[:-3]
+                    score = 10_000 + len(prefix)
+                    prev = self.prefix_dir.get(prefix)
+                    if prev is None or score > prev[0]:
+                        self.prefix_dir[prefix] = (score, shard)
+                elif pat.endswith("/*") and "*" not in pat[:-2]:
+                    prefix = pat[:-2]
+                    score = 50_000 + len(prefix)
+                    prev = self.direct_dir.get(prefix)
+                    if prev is None or score > prev[0]:
+                        self.direct_dir[prefix] = (score, shard)
+                elif not any(ch in pat for ch in ("*", "?", "[")):
+                    score = 100_000 + len(pat)
+                    prev = self.exact.get(pat)
+                    if prev is None or score > prev[0]:
+                        self.exact[pat] = (score, shard)
+                else:
+                    # Could match exact literal too if path contains glob chars, plus fnmatch fallback
+                    self.wildcards.append((pat, 5_000 + len(pat), shard))
+
+    def match(self, rel_path: str) -> ShardSpec:
+        # 1. Exact path match (score 100,000+) always dominates
+        hit = self.exact.get(rel_path)
+        if hit is not None:
+            return hit[1]
+
+        # 2. Direct directory match `dir/*` or root `*` (score 50,000+) dominates prefix/wildcards
+        parent = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+        hit = self.direct_dir.get(parent)
+        if hit is not None:
+            return hit[1]
+
+        # 3. Longest recursive prefix `dir/**` (score 10,000+len) dominates fnmatch/catchall
+        if self.prefix_dir:
+            cur = rel_path
+            while cur:
+                hit = self.prefix_dir.get(cur)
+                if hit is not None:
+                    return hit[1]
+                if "/" not in cur:
+                    break
+                cur = cur.rsplit("/", 1)[0]
+
+        # 4. Rare arbitrary fnmatch wildcards (score 5,000+len)
+        if self.wildcards:
+            best_shard: ShardSpec | None = None
+            best_score = 0
+            for pat, score, shard in self.wildcards:
+                if pat == rel_path:
+                    ex_score = 100_000 + len(pat)
+                    if ex_score > best_score:
+                        best_score = ex_score
+                        best_shard = shard
+                elif fnmatch.fnmatch(rel_path, pat) and score > best_score:
+                    best_score = score
+                    best_shard = shard
+            if best_shard is not None:
+                return best_shard
+
+        if self.catchall_star is not None:
+            return self.catchall_star
+        return self.fallback
+
+
 def resolve_shard_files(plan: ShardPlan, scan: ScanResult) -> dict[str, list[ScannedFile]]:
-    """Dynamically map currently scanned files onto persisted shards using glob specificity + catch-all."""
+    """Dynamically map currently scanned files onto persisted shards using indexed glob specificity."""
     mapping: dict[str, list[ScannedFile]] = {s.module_id: [] for s in plan.shards}
     if not plan.shards:
         return mapping
@@ -646,24 +733,13 @@ def resolve_shard_files(plan: ShardPlan, scan: ScanResult) -> dict[str, list[Sca
         non_test_shards[-1] if non_test_shards else plan.shards[-1]
     )
 
+    prod_pool = non_test_shards if non_test_shards else plan.shards
+    prod_index = _PoolGlobIndex(prod_pool, catchall_shard)
+    test_index = _PoolGlobIndex(test_shards, test_shards[0]) if (plan.separate_tests and test_shards) else None
+
     for sf in scan.files:
-        if plan.separate_tests and sf.is_test and test_shards:
-            pool = test_shards
-            fallback = test_shards[0]
-        else:
-            pool = non_test_shards if non_test_shards else plan.shards
-            fallback = catchall_shard
-
-        best_shard: ShardSpec | None = None
-        best_score = 0
-        for shard in pool:
-            for glob_pat in shard.globs:
-                score = _match_glob_specificity(sf.rel_path, glob_pat)
-                if score > best_score:
-                    best_score = score
-                    best_shard = shard
-
-        chosen = best_shard if best_shard is not None else fallback
+        idx = test_index if (test_index is not None and sf.is_test) else prod_index
+        chosen = idx.match(sf.rel_path)
         mapping[chosen.module_id].append(sf)
 
     for files in mapping.values():
@@ -724,7 +800,19 @@ def ensure_shard_plan(
     ignore_globs: Sequence[str] | None = None,
 ) -> tuple[ShardPlan, ScanResult, bool]:
     """Load existing ShardPlan or build & persist a fresh one. Returns (plan, scan, rebuilt)."""
-    scan = scan_workspace(workspace_path, ignore_globs=ignore_globs)
+    from codescope.snapshot import (
+        build_baseline_snapshot,
+        load_baseline_snapshot,
+        save_baseline_snapshot,
+        snapshot_known_files,
+    )
+
+    existing_snap = load_baseline_snapshot(workspace_path, data_dir=data_dir)
+    scan = scan_workspace(
+        workspace_path,
+        ignore_globs=ignore_globs,
+        known_files=snapshot_known_files(existing_snap),
+    )
     if not refresh:
         existing = load_shard_plan(workspace_path, data_dir=data_dir)
         if existing is not None:
@@ -732,7 +820,5 @@ def ensure_shard_plan(
 
     plan = build_shard_plan(scan, sharding_cfg)
     save_shard_plan(plan, data_dir=data_dir)
-    from codescope.snapshot import build_baseline_snapshot, save_baseline_snapshot
-
     save_baseline_snapshot(build_baseline_snapshot(plan, scan), data_dir=data_dir)
     return plan, scan, True

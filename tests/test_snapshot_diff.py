@@ -344,3 +344,79 @@ def test_context_config_workspace_override_and_dashboard_roundtrip(tmp_path: Pat
             assert r_state3.json()["shards_by_workspace"][str(repo.resolve())]["update_mode"] == "cold_hot"
     finally:
         mgr.stop()
+
+
+def test_mega_repo_bounded_tree_fast_scan_and_indexed_shard_matching(tmp_path: Path) -> None:
+    from codescope.prompt_builder import build_compact_repo_tree
+    from codescope.scanner import ScannedFile, ScanResult
+    from codescope.sharder import ShardPlan, ShardSpec, _match_glob_specificity, resolve_shard_files
+    from codescope.snapshot import snapshot_known_files
+    from codescope.tokenizer import estimate_tokens
+
+    # 1. Bounded repo tree caps massive directory counts strictly within max_tokens
+    fake_files = [
+        ScannedFile(
+            rel_path=f"pkg_{i // 40:02d}/sub_{(i // 8) % 5:02d}/leaf_{i % 8}/module_{i:04d}.py",
+            abs_path=tmp_path / f"f_{i}.py",
+            size=100,
+            mtime_ns=1_700_000_000_000_000_000,
+            tokens=30,
+            is_test=False,
+        )
+        for i in range(1200)
+    ]
+    big_scan = ScanResult(workspace_root=tmp_path, files=fake_files, total_tokens=36000)
+    bounded = build_compact_repo_tree(big_scan, max_tokens=1200)
+    assert estimate_tokens(bounded) <= 1200
+    assert "[REPOSITORY TREE (COMPACT" in bounded
+
+    # 2. Fast snapshot-cached scan_workspace skips unchanged files and matches cold scan identically
+    repo = tmp_path / "fast_scan_repo"
+    data_dir = tmp_path / "fast_data"
+    (repo / "alpha").mkdir(parents=True)
+    for i in range(15):
+        (repo / "alpha" / f"f_{i}.py").write_text(f"VAL_{i} = {i}\n" * 10, encoding="utf-8")
+
+    plan, scan_cold, _ = ensure_shard_plan(repo, ShardingConfig(), data_dir=data_dir)
+    snap = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap is not None
+    scan_fast = scan_workspace(repo, known_files=snapshot_known_files(snap))
+    assert [(f.rel_path, f.tokens) for f in scan_fast.files] == [(f.rel_path, f.tokens) for f in scan_cold.files]
+
+    # Modify 1 file -> fast scan must detect updated token count
+    mod_file = repo / "alpha" / "f_0.py"
+    mod_file.write_text("VAL_0 = 999\n" * 100, encoding="utf-8")
+    scan_updated = scan_workspace(repo, known_files=snapshot_known_files(snap))
+    old_tok = next(f.tokens for f in scan_cold.files if f.rel_path == "alpha/f_0.py")
+    new_tok = next(f.tokens for f in scan_updated.files if f.rel_path == "alpha/f_0.py")
+    assert new_tok > old_tok
+
+    # 3. Indexed resolve_shard_files matches linear _match_glob_specificity 100% identically
+    shards = [
+        ShardSpec(module_id="exact_mod", name="E", dirs=["pkg_00"], globs=["pkg_00/sub_00/leaf_0/module_0000.py", "pkg_00/sub_00/*"]),
+        ShardSpec(module_id="prefix_mod", name="P", dirs=["pkg_00"], globs=["pkg_00/**", "pkg_01/sub_01/**"]),
+        ShardSpec(module_id="wild_mod", name="W", dirs=["."], globs=["*module_0123.py"]),
+        ShardSpec(module_id="catchall", name="C", dirs=["."], globs=["**"], is_catchall=True),
+    ]
+    test_plan = ShardPlan(
+        workspace_path=str(tmp_path),
+        repo_hash="abc",
+        baseline_mtime_ns=0,
+        created_at="",
+        target_tokens=180000,
+        max_tokens=260000,
+        shared_base_max_tokens=20000,
+        separate_tests=False,
+        shards=shards,
+    )
+    indexed_res = resolve_shard_files(test_plan, big_scan)
+    for sid, flist in indexed_res.items():
+        for sf in flist:
+            best_s, best_sc = shards[-1].module_id, 0
+            for s in shards:
+                for g in s.globs:
+                    sc = _match_glob_specificity(sf.rel_path, g)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_s = s.module_id
+            assert sid == best_s, f"Mismatch on {sf.rel_path}: indexed={sid} linear={best_s}"

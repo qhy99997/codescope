@@ -68,6 +68,15 @@ class BaselineSnapshot:
     module_cold_order: dict[str, list[str]] = field(default_factory=dict)
     files: dict[str, SnapshotFileEntry] = field(default_factory=dict)
     version: int = 1
+    _known_files_cache: dict[str, tuple[int, int, int]] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def known_files_map(self) -> dict[str, tuple[int, int, int]]:
+        """Cached {rel_path: (mtime_ns, size, tokens)} map for fast incremental scan_workspace."""
+        if self._known_files_cache is None:
+            self._known_files_cache = {
+                rel: (e.mtime_ns, e.size, e.tokens) for rel, e in self.files.items()
+            }
+        return self._known_files_cache
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -134,20 +143,15 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _build_repo_tree_text(scan: ScanResult) -> str:
-    by_dir: dict[str, list[str]] = {}
-    for sf in scan.files:
-        if "/" in sf.rel_path:
-            parent, name = sf.rel_path.rsplit("/", 1)
-        else:
-            parent, name = ".", sf.rel_path
-        by_dir.setdefault(parent, []).append(name)
+def snapshot_known_files(snapshot: BaselineSnapshot | None) -> dict[str, tuple[int, int, int]] | None:
+    """Return cached (mtime_ns, size, tokens) lookup map for scan_workspace, or None."""
+    return snapshot.known_files_map() if snapshot is not None else None
 
-    lines = ["[REPOSITORY TREE]"]
-    for directory in sorted(by_dir.keys()):
-        names = sorted(by_dir[directory])
-        lines.append(f"{directory}/: {', '.join(names)}")
-    return "\n".join(lines)
+
+def _build_repo_tree_text(scan: ScanResult) -> str:
+    from codescope.prompt_builder import build_compact_repo_tree
+
+    return build_compact_repo_tree(scan)
 
 
 def _run_git_cmd(workspace_root: Path, args: list[str], *, timeout: float = 10.0) -> subprocess.CompletedProcess[bytes] | None:

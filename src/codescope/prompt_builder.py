@@ -122,8 +122,19 @@ def build_layer1_system_prompt(
     return base
 
 
-def build_compact_repo_tree(scan: ScanResult) -> str:
-    """Build a deterministic, metadata-free compact directory tree for Layer 3."""
+DEFAULT_MAX_REPO_TREE_TOKENS = 4_000
+
+
+def build_compact_repo_tree(
+    scan: ScanResult,
+    *,
+    max_tokens: int = DEFAULT_MAX_REPO_TREE_TOKENS,
+) -> str:
+    """Build a deterministic, token-bounded compact directory tree for Layer 3.
+
+    Small/medium repos emit the full file listing verbatim; large repos progressively
+    collapse bulky/deep directories and roll up deep subtrees so Layer 3 never blows up.
+    """
     by_dir: dict[str, list[str]] = {}
     for sf in scan.files:
         if "/" in sf.rel_path:
@@ -132,11 +143,95 @@ def build_compact_repo_tree(scan: ScanResult) -> str:
             parent, name = ".", sf.rel_path
         by_dir.setdefault(parent, []).append(name)
 
-    lines = ["[REPOSITORY TREE]"]
-    for directory in sorted(by_dir.keys()):
-        names = sorted(by_dir[directory])
-        lines.append(f"{directory}/: {', '.join(names)}")
-    return "\n".join(lines)
+    sorted_dirs = sorted(by_dir.keys())
+    for d in sorted_dirs:
+        by_dir[d].sort()
+
+    # Stage 0: full listing (exact legacy format when within budget)
+    rendered: dict[str, str] = {d: f"{d}/: {', '.join(by_dir[d])}" for d in sorted_dirs}
+    full_text = "\n".join(["[REPOSITORY TREE]", *(rendered[d] for d in sorted_dirs)])
+    if max_tokens <= 0 or estimate_tokens(full_text) <= max_tokens:
+        return full_text
+
+    # Stage 1: progressively collapse deepest & longest directories into count + sample
+    header = f"[REPOSITORY TREE (COMPACT, {len(scan.files)} files across {len(sorted_dirs)} dirs)]"
+    line_tokens = {d: estimate_tokens(rendered[d]) for d in sorted_dirs}
+    total_tok = estimate_tokens(header) + sum(line_tokens.values())
+
+    def _dir_depth(d: str) -> int:
+        return 0 if d == "." else d.count("/") + 1
+
+    collapse_order = sorted(
+        sorted_dirs,
+        key=lambda d: (-_dir_depth(d), -line_tokens[d], d),
+    )
+    for d in collapse_order:
+        if total_tok <= max_tokens:
+            break
+        names = by_dir[d]
+        if len(names) <= 3:
+            continue
+        compact_line = f"{d}/: ({len(names)} files: {', '.join(names[:2])}, ...)"
+        new_tok = estimate_tokens(compact_line)
+        if new_tok < line_tokens[d]:
+            total_tok -= line_tokens[d] - new_tok
+            rendered[d] = compact_line
+            line_tokens[d] = new_tok
+
+    if total_tok <= max_tokens:
+        return "\n".join([header, *(rendered[d] for d in sorted_dirs)])
+
+    # Stage 2: roll up deep subtrees by stepping max_depth down 4 -> 3 -> 2 -> 1
+    for max_depth in (4, 3, 2, 1):
+        rolled_files: dict[str, int] = {}
+        rolled_subdirs: dict[str, int] = {}
+        kept_lines: dict[str, str] = {}
+        for d in sorted_dirs:
+            depth = _dir_depth(d)
+            if depth <= max_depth:
+                kept_lines[d] = rendered[d]
+            else:
+                parts = d.split("/")
+                anc = "/".join(parts[:max_depth])
+                rolled_files[anc] = rolled_files.get(anc, 0) + len(by_dir[d])
+                rolled_subdirs[anc] = rolled_subdirs.get(anc, 0) + 1
+
+        out_lines = [header]
+        for key in sorted(set(kept_lines.keys()) | set(rolled_files.keys())):
+            if key in kept_lines:
+                out_lines.append(kept_lines[key])
+            if key in rolled_files:
+                out_lines.append(
+                    f"{key}/**: ({rolled_files[key]} files across {rolled_subdirs[key]} subdirs)"
+                )
+        candidate = "\n".join(out_lines)
+        if estimate_tokens(candidate) <= max_tokens:
+            return candidate
+
+    # Stage 3: hard floor for pathological repos with thousands of top-level dirs
+    top_counts: dict[str, tuple[int, int]] = {}
+    for d in sorted_dirs:
+        top = "." if d == "." else d.split("/", 1)[0]
+        fc, dc = top_counts.get(top, (0, 0))
+        top_counts[top] = (fc + len(by_dir[d]), dc + 1)
+
+    ranked_tops = sorted(top_counts.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    final_lines = [header]
+    used_tok = estimate_tokens(header) + 32
+    omitted_dirs = 0
+    omitted_files = 0
+    for top, (fc, dc) in ranked_tops:
+        line = f"{top}/**: ({fc} files across {dc} dirs)"
+        lt = estimate_tokens(line)
+        if used_tok + lt > max_tokens:
+            omitted_dirs += dc
+            omitted_files += fc
+            continue
+        final_lines.append(line)
+        used_tok += lt
+    if omitted_dirs > 0:
+        final_lines.append(f"... ({omitted_files} more files across {omitted_dirs} dirs omitted for budget)")
+    return "\n".join(final_lines)
 
 
 def _render_file_section(header_tag: str, files: list[ScannedFile]) -> str:

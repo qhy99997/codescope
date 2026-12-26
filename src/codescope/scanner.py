@@ -448,6 +448,7 @@ def scan_workspace(
     estimator: TokenEstimator = DEFAULT_ESTIMATOR,
     max_file_bytes: int = MAX_FILE_BYTES_DEFAULT,
     ignore_globs: Sequence[str] | None = None,
+    known_files: dict[str, tuple[int, int, int]] | None = None,
 ) -> ScanResult:
     """Walk a workspace, honoring multi-language blacklists, recursive .gitignore, extra globs, and secret filters."""
     root = Path(workspace_path).expanduser().resolve()
@@ -550,16 +551,25 @@ def scan_workspace(
                 result.skipped_ignored_count += 1
                 continue
 
-            try:
-                with abs_file.open("rb") as handle:
-                    sample = handle.read(8192)
-                if _is_binary_bytes(sample):
+            cached = known_files.get(rel_posix) if known_files is not None else None
+            if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                tokens = cached[2]
+            else:
+                try:
+                    raw_bytes = abs_file.read_bytes()
+                except OSError:
+                    continue
+                if _is_binary_bytes(raw_bytes[:8192]):
                     result.skipped_ignored_count += 1
                     continue
-            except OSError:
-                continue
+                text = raw_bytes.decode("utf-8", errors="replace")
+                tokens = estimator.estimate_file(
+                    abs_file,
+                    size=stat.st_size,
+                    mtime_ns=stat.st_mtime_ns,
+                    content=text,
+                )
 
-            tokens = estimator.estimate_file(abs_file, size=stat.st_size, mtime_ns=stat.st_mtime_ns)
             result.files.append(
                 ScannedFile(
                     rel_path=rel_posix,
