@@ -298,14 +298,26 @@ def _format_answer_footer(
     return f"\n\n---\n{stats}\n{hint}"
 
 
-def _missing_key_message(dashboard_url: str | None) -> str:
+def format_backend_setup_hint(dashboard_url: str | None = None, *, provider: str = "openai") -> str:
+    """Return concise, actionable setup instructions for configuring either OpenAI API or `agy_cli`."""
     dash_hint = f"本地管理面板 {dashboard_url} -> Settings" if dashboard_url else "本地管理面板 Settings 页面"
+    if provider == "agy_cli":
+        return (
+            "CodeScope 当前使用 `agy_cli` 后端，但本机未找到可用的 `agy` 可执行文件。\n"
+            "请通过以下任一方式完成配置后重试：\n"
+            f"1. 安装并登录 Antigravity CLI（`agy`），或在 {dash_hint} 检查 `agy_bin` 路径（`agy_agent` 默认使用插件内置 `codescope-expert`）。\n"
+            f"2. 在 {dash_hint} 将 `provider` 切换为 `openai` 并填写 `base_url`、`api_key` 与 `model`（或设置环境变量 `CODESCOPE_PROVIDER=openai` 与 `CODESCOPE_API_KEY`）。"
+        )
     return (
-        "CodeScope 尚未配置 API Key，无法调用外部模块专家模型。\n"
-        f"请通过以下任一方式完成配置后重试：\n"
-        f"1. 打开 {dash_hint} 填写 `base_url`、`api_key` 与 `model` 并点击保存（可顺手点击 Ping API 验证连通性）。\n"
-        f"2. 在运行环境中设置 `CODESCOPE_API_KEY`（及可选 `CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`）。"
+        "CodeScope 尚未配置模型后端（`api_key` 为空），无法调用外部模块专家模型。\n"
+        "请通过以下任一方式完成配置后重试：\n"
+        f"1. 打开 {dash_hint} 填写 `base_url`、`api_key` 与 `model` 并保存（可点击 Ping API 验证连通性），或直接设置环境变量 `CODESCOPE_API_KEY`（及可选 `CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`）。\n"
+        f"2. 无需 API Key：若本机已安装并登录 Antigravity CLI（`agy`），可在 {dash_hint} 将 `provider` 切换为 `agy_cli`（或设置 `CODESCOPE_PROVIDER=agy_cli`），默认复用插件内置 `codescope-expert`。"
     )
+
+
+def _missing_key_message(dashboard_url: str | None) -> str:
+    return format_backend_setup_hint(dashboard_url, provider="openai")
 
 
 def _parse_duration_header(raw: str) -> float | None:
@@ -456,8 +468,39 @@ async def _ask_module_via_agy_cli(
     data_dir: str | Path | None = None,
     keep_warm: bool = True,
     agy_pool: AgyWorkerPool | None = None,
+    dashboard_url: str | None = None,
 ) -> ExpertAnswer:
     resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
+    if not resolve_agy_binary(config.api.agy_bin):
+        total_ms = (time.perf_counter() - wall_start) * 1000.0
+        err_str = "Antigravity CLI (`agy`) not found or rejected by safety validation."
+        msg = format_backend_setup_hint(dashboard_url, provider="agy_cli")
+        _safe_record_telemetry(
+            telemetry,
+            RequestTelemetry(
+                workspace_path=str(scan.workspace_root),
+                module_id=module_id,
+                model=config.api.model,
+                question_preview=question,
+                status="error",
+                error_message=err_str,
+                assemble_ms=assembled.assemble_ms,
+                total_ms=total_ms,
+                cold_tokens=assembled.cold_tokens,
+                shared_base_tokens=assembled.shared_base_tokens,
+                hot_tokens=assembled.hot_tokens,
+                currency=config.pricing.currency,
+            ),
+        )
+        return ExpertAnswer(
+            module_id=module_id,
+            ok=False,
+            text=msg,
+            error_message=err_str,
+            assemble_ms=assembled.assemble_ms,
+            total_ms=total_ms,
+            currency=config.pricing.currency,
+        )
     pool = agy_pool or get_default_agy_pool()
     try:
         res = await pool.run_module_turn(
@@ -656,6 +699,7 @@ async def ask_module_async(
             data_dir=data_dir,
             keep_warm=keep_warm,
             agy_pool=agy_pool,
+            dashboard_url=dashboard_url,
         )
 
     if not config.api.api_key:

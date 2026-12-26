@@ -28,6 +28,7 @@ from codescope.lifecycle import (
 from codescope.llm_client import (
     ask_module_async,
     ask_modules_parallel_async,
+    format_backend_setup_hint,
     generate_module_summaries_async,
     is_backend_configured,
 )
@@ -603,6 +604,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         except (ValueError, FileNotFoundError) as exc:
             return str(exc)
 
+        cfg = load_config(data_dir=resolved_data_dir, workspace_path=Path(res.workspace_path), apply_env=True)
+        backend_ready = is_backend_configured(cfg)
         warmup_line = ""
         if warmup:
             if res.warmup_skipped_reason == "backend_not_configured":
@@ -631,9 +634,20 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         ]
         if warmup_line:
             lines.append(warmup_line)
+        if not backend_ready:
+            lines.append(
+                "\n> **后端尚未就绪**：\n"
+                + "\n".join(
+                    f"> {ln}"
+                    for ln in format_backend_setup_hint(dashboard_mgr.url, provider=res.provider).splitlines()
+                )
+            )
         if dashboard_mgr.url:
             lines.append(f"- 本地管理面板：{dashboard_mgr.url}")
-        lines.append("- 下一步：可直接调用 `route_modules` / `ask_module` / `ask_modules_parallel`；结束开发或切换项目时调用 `stop_workspace` 停保活并释放热管道。")
+        if backend_ready:
+            lines.append("- 下一步：可直接调用 `route_modules` / `ask_module` / `ask_modules_parallel`；结束开发或切换项目时调用 `stop_workspace` 停保活并释放热管道。")
+        else:
+            lines.append("- 下一步：本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 已可用；完成上方后端配置后即可调用 `ask_module` / `ask_modules_parallel`。")
         return "\n".join(lines)
 
     @mcp.tool()

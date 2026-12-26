@@ -6,7 +6,6 @@
         "run",
         "--quiet",
         "--directory", "${PLUGIN_ROOT}",
-        "--no-sync",
         "python", "-m", "codescope.server",
         "--data-dir", "${PLUGIN_ROOT}/data"
       ],

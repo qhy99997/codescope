@@ -57,12 +57,17 @@ description: >-
 - 当存在接近或超过阈值的模块时，`init_workspace` 会自动附带“目录 Token 分布（调参参考）”，无需额外写脚本统计。
 - 如果扫描结果显示仓库体量很小（例如少于 10 个源码文件且低于 20,000 tokens），提醒用户平时直接读文件或用 `grep_search` 更快。
 
-### 3. 配套边界（保持初始化轻快）
+### 3. 后端尚未配置时的引导
+当新环境首次安装插件、`start_workspace` 提示「后端尚未就绪 / 预热已跳过」，或 `ask_module` 返回缺少 API Key / 找不到 `agy` 时，先明确告知用户本地只读工具（`grep_search`、`list_modules`、`route_modules`）已可直接使用，并按以下二选一方式引导用户完成配置（配置存于插件 `data/config.json`）：
+1. **Antigravity 内置模型（`agy_cli`，无需 API Key）**：确保本机已安装并登录 Antigravity CLI（`agy`），在本地管理面板（默认 `http://127.0.0.1:18765` → **Settings**）将 `provider` 设为 `agy_cli`（或设置环境变量 `CODESCOPE_PROVIDER=agy_cli`；可选 `CODESCOPE_AGY_BIN`）。专家 Agent 默认复用插件内置的 `codescope-expert`，无需手动创建。
+2. **OpenAI 兼容 API（`openai`）**：在本地管理面板 **Settings** 填写 `base_url`、`api_key`、`model` 并保存（可点击 **Ping API** 验证连通性），或设置环境变量 `CODESCOPE_API_KEY`（及可选 `CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`）。
+
+### 4. 配套边界（保持初始化轻快）
 - **不要在初始化阶段顺带激活 Serena LSP**：Serena 首次激活需拉起语言服务并建立项目符号索引（耗时几十秒）；留到后续真正需要符号跳转、全量引用或安全重构时再按需调用 `codescope_lsp.activate_project(project="<repo_root>")`。
 - **本地观测与 API 配置面板**：`init_workspace` 输出已附带面板地址；仅当用户显式需要打开面板或排查端口时再调用 `codescope_experts.get_dashboard_url(open_in_browser=False)`。
 
-### 4. 输出操作摘要
+### 5. 输出操作摘要
 向用户简明汇报：
 1. 生成或加载的模块数量、共享底座文件数、当前运行态（`running` / `stopped`）及各模块冷/热 Token 水位。
-2. 若执行的是 `start_workspace`（已进入 `running` 态），说明后续跨模块调查可直接复用模块专家；若仅执行 `init_workspace`（仍处于 `stopped` 态），提醒需在启用问答前调用 `start_workspace`。
+2. 若执行的是 `start_workspace`（已进入 `running` 态），说明后续跨模块调查可直接复用模块专家；若仅执行 `init_workspace`（仍处于 `stopped` 态），提醒需在启用问答前调用 `start_workspace`；若后端尚未配置，按第 3 节给出简洁配置指引。
 3. 若所有模块均无 `OVER-MAX` 告警，直接结束汇报，不要主动引导用户再做额外的调参、生成摘要或预激活 Serena。
