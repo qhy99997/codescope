@@ -21,6 +21,8 @@ _DEFAULT_OPENAI_MODEL = "deepseek-chat"
 _DEFAULT_AGY_MODEL = "gemini-helium-medium"
 _VALID_API_PROVIDERS: frozenset[str] = frozenset({"openai", "agy_cli"})
 _DEFAULT_AGY_AGENT = "codescope-expert"
+_VALID_AGY_SESSION_MODES: frozenset[str] = frozenset({"acp_fork", "stream_json"})
+_DEFAULT_AGY_SESSION_MODE = "acp_fork"
 _AGY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _ALLOWED_AGY_BASENAMES: frozenset[str] = frozenset({"agy", "agy.exe"})
 _FORBIDDEN_AGY_EXTS: frozenset[str] = frozenset({".cmd", ".bat", ".ps1", ".vbs", ".js", ".jse", ".msc", ".hta", ".sh"})
@@ -35,6 +37,8 @@ DEFAULT_CONFIG_DICT: dict[str, Any] = {
         "model": "deepseek-chat",
         "agy_bin": "",
         "agy_agent": "codescope-expert",
+        "agy_session_mode": "acp_fork",
+        "agy_cleanup_forks": True,
         "agy_max_session_turns": 12,
         "agy_idle_close_seconds": 2400,
         "timeout_seconds": 180,
@@ -102,6 +106,8 @@ class ApiConfig:
     model: str = "deepseek-chat"
     agy_bin: str = ""
     agy_agent: str = "codescope-expert"
+    agy_session_mode: str = "acp_fork"  # acp_fork | stream_json
+    agy_cleanup_forks: bool = True
     agy_max_session_turns: int = 12
     agy_idle_close_seconds: int = 2400
     timeout_seconds: float = 180.0
@@ -361,6 +367,11 @@ def normalize_config_dict(raw: dict[str, Any]) -> CodeScopeConfig:
     except ValueError:
         agy_agent = _DEFAULT_AGY_AGENT
 
+    agy_session_mode = str(api_raw.get("agy_session_mode", _DEFAULT_AGY_SESSION_MODE)).strip().lower()
+    if agy_session_mode not in _VALID_AGY_SESSION_MODES:
+        agy_session_mode = _DEFAULT_AGY_SESSION_MODE
+    agy_cleanup_forks = _coerce_bool(api_raw.get("agy_cleanup_forks"), True)
+
     try:
         base_url = validate_http_url(api_raw.get("base_url", _DEFAULT_API_BASE_URL))
     except ValueError:
@@ -382,6 +393,8 @@ def normalize_config_dict(raw: dict[str, Any]) -> CodeScopeConfig:
             model=model_val,
             agy_bin=agy_bin,
             agy_agent=agy_agent,
+            agy_session_mode=agy_session_mode,
+            agy_cleanup_forks=agy_cleanup_forks,
             agy_max_session_turns=_coerce_int(api_raw.get("agy_max_session_turns"), 12, 1, 100),
             agy_idle_close_seconds=_coerce_int(api_raw.get("agy_idle_close_seconds"), 2400, 30, 14400),
             timeout_seconds=_coerce_float(api_raw.get("timeout_seconds"), 180.0, 5.0, 600.0),
@@ -540,6 +553,7 @@ def load_config(
         env_model = os.environ.get("CODESCOPE_MODEL", "").strip()
         env_agy_bin = os.environ.get("CODESCOPE_AGY_BIN", "").strip()
         env_agy_agent = os.environ.get("CODESCOPE_AGY_AGENT", "").strip()
+        env_agy_session_mode = os.environ.get("CODESCOPE_AGY_SESSION_MODE", "").strip().lower()
         if env_provider in _VALID_API_PROVIDERS:
             prev_provider = str(raw.get("api", {}).get("provider", "openai")).strip().lower()
             raw.setdefault("api", {})["provider"] = env_provider
@@ -560,6 +574,12 @@ def load_config(
             raw.setdefault("api", {})["agy_bin"] = env_agy_bin
         if env_agy_agent:
             raw.setdefault("api", {})["agy_agent"] = env_agy_agent
+        if env_agy_session_mode:
+            raw.setdefault("api", {})["agy_session_mode"] = (
+                env_agy_session_mode
+                if env_agy_session_mode in _VALID_AGY_SESSION_MODES
+                else _DEFAULT_AGY_SESSION_MODE
+            )
 
     return normalize_config_dict(raw)
 
@@ -603,6 +623,17 @@ def save_config(
             api_updates["agy_agent"] = validate_agy_identifier(
                 submitted_agent, field_name="agy_agent", allow_empty=False
             )
+        if "agy_session_mode" in api_updates:
+            submitted_mode = (
+                str(api_updates.get("agy_session_mode") or "").strip().lower() or _DEFAULT_AGY_SESSION_MODE
+            )
+            if submitted_mode not in _VALID_AGY_SESSION_MODES:
+                raise ValueError(
+                    f"Unsupported agy_session_mode: {submitted_mode!r}. Expected 'acp_fork' or 'stream_json'."
+                )
+            api_updates["agy_session_mode"] = submitted_mode
+        if "agy_cleanup_forks" in api_updates:
+            api_updates["agy_cleanup_forks"] = _coerce_bool(api_updates.get("agy_cleanup_forks"), True)
         if (
             next_provider == "agy_cli"
             and existing.api.provider != "agy_cli"

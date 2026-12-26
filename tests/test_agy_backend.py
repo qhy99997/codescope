@@ -82,6 +82,9 @@ LOG_PATH = Path({str(log_path)!r})
 STATE_DIR = Path({str(state_dir)!r})
 
 args = sys.argv[1:]
+if args and args[0] == "acp":
+    sys.stderr.write("error: unknown subcommand 'acp'\\n")
+    sys.exit(2)
 if args and args[0] == "models":
     print("Fetching available models...")
     print("gemini-helium-medium\\tGemini Helium (Medium)")
@@ -468,6 +471,7 @@ async def test_agy_cli_session_reuse_diff_keepalive_rotation_and_parallel(
             model="gemini-helium-medium",
             agy_bin=str(fake_agy),
             agy_agent="codescope-expert",
+            agy_session_mode="stream_json",
             agy_max_session_turns=4,
             timeout_seconds=30.0,
         ),
@@ -674,6 +678,7 @@ async def test_agy_cli_cancellation_no_stream_desync_and_background_reaper(
             model="gemini-helium-medium",
             agy_bin=str(fake_agy),
             agy_agent="codescope-expert",
+            agy_session_mode="stream_json",
             agy_max_session_turns=10,
             agy_idle_close_seconds=30,
             timeout_seconds=15.0,
@@ -1188,6 +1193,7 @@ async def test_h13_smart_error_classification_session_preservation_and_usage_acc
             model="gemini-helium-medium",
             agy_bin=str(fake_agy),
             agy_agent="codescope-expert",
+            agy_session_mode="stream_json",
             agy_max_session_turns=10,
             max_retries=2,
             retry_base_seconds=0.05,

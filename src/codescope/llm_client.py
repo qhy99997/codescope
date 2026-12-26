@@ -279,10 +279,18 @@ def _format_answer_footer(
     auto_rebase_reason: str = "",
     provider: str = "openai",
     session_turn: int = 0,
+    session_mode: str = "stream_json",
 ) -> str:
     hit_pct = answer.cache_hit_rate * 100.0
     mode_tag = f"diff_overlay({diff_engine})" if update_mode == "diff_overlay" else "cold_hot"
-    provider_tag = f" | backend=agy_cli(turn={session_turn})" if provider == "agy_cli" else ""
+    if provider == "agy_cli":
+        provider_tag = (
+            " | backend=agy_cli(acp_fork)"
+            if session_mode == "acp_fork"
+            else f" | backend=agy_cli(turn={session_turn})"
+        )
+    else:
+        provider_tag = ""
     rebase_tag = f" | auto_rebased=({auto_rebase_reason})" if auto_rebase_reason else ""
     stats = (
         f"[CodeScope Stats] module={answer.module_id} | model={model}{provider_tag} | mode={mode_tag}{rebase_tag} | "
@@ -646,7 +654,7 @@ async def _ask_module_via_agy_cli(
     )
     answer.text = (
         f"{final_content}"
-        f"{_format_answer_footer(answer, config.api.model, update_mode=assembled.update_mode, diff_engine=assembled.diff_engine, auto_rebase_reason=auto_rebase_reason, provider='agy_cli', session_turn=res.session_turn)}"
+        f"{_format_answer_footer(answer, config.api.model, update_mode=assembled.update_mode, diff_engine=assembled.diff_engine, auto_rebase_reason=auto_rebase_reason, provider='agy_cli', session_turn=res.session_turn, session_mode=res.session_mode)}"
     )
     return answer
 
@@ -1110,24 +1118,14 @@ async def probe_module_cache_async(
         resolved_dir = Path(data_dir) if data_dir is not None else telemetry.data_dir
         pool = agy_pool or get_default_agy_pool()
         try:
-            if allow_cold_init:
-                res = await pool.run_module_turn(
-                    workspace_root=scan.workspace_root,
-                    module_id=module_id,
-                    assembled=assembled,
-                    prompt_question="Reply with OK only.",
-                    config=config,
-                    data_dir=resolved_dir,
-                    keep_warm=True,
-                )
-            else:
-                res = await pool.probe_module_cache(
-                    workspace_root=scan.workspace_root,
-                    module_id=module_id,
-                    assembled=assembled,
-                    config=config,
-                    data_dir=resolved_dir,
-                )
+            res = await pool.probe_module_cache(
+                workspace_root=scan.workspace_root,
+                module_id=module_id,
+                assembled=assembled,
+                config=config,
+                data_dir=resolved_dir,
+                allow_cold_init=allow_cold_init,
+            )
         except Exception as exc:
             total_ms = (time.perf_counter() - wall_start) * 1000.0
             err_str = str(exc) or exc.__class__.__name__

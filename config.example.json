@@ -6,6 +6,8 @@
     "model": "deepseek-chat",
     "agy_bin": "",
     "agy_agent": "codescope-expert",
+    "agy_session_mode": "acp_fork",
+    "agy_cleanup_forks": true,
     "agy_max_session_turns": 12,
     "agy_idle_close_seconds": 2400,
     "timeout_seconds": 180,

@@ -58,11 +58,11 @@ CodeScope 将宏观分片模块专家（`codescope_experts`）、内置高速文
   1. **Overview**：总 Token 消耗、综合前缀缓存命中率、估算费用与缓存节省、平均/P95 耗时及各模块柱状分布。
   2. **Requests**：查看 `assemble_ms / llm_ms / rg_ms / total_ms` 分阶段耗时、内部 `rg` 工具轮数、单次缓存命中率，展开查看冷区/共享底座/热区 Token 构成与报错信息。
   3. **Shards**：检查各工作区模块分片的目录 glob、三段冷热水位条、专家运行态（`running` / `stopped` 与活跃热管道数）与超限告警，支持一键启动专家、启动并预热、停止专家以及重建分片基线。
-  4. **Settings**：热修改 API 地址/密钥/模型、分片目标与上限 Token、并发数、计费单价与面板端口，并支持 `Ping` 测试连通性与清空统计日志。
+  4. **Settings**：热修改 API 地址/密钥/模型、Antigravity CLI 会话模式（默认 `acp_fork` 锚点分叉，可切换 `stream_json` 兼容兜底）与临时分支自动清理、分片目标与上限 Token、并发数、计费单价与面板端口，并支持 `Ping` 测试连通性与清空统计日志。
 
 ## 四、单仓库配置覆盖（`.codescope.json`）
 
-可在特定代码仓库根目录放置 `.codescope.json`，仅覆盖需要定制的字段（与全局 `data/config.json` 深度合并，且支持环境变量 `CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL` 覆盖）。
+可在特定代码仓库根目录放置 `.codescope.json`，仅覆盖需要定制的字段（与全局 `data/config.json` 深度合并，且支持环境变量 `CODESCOPE_PROVIDER`、`CODESCOPE_API_KEY`、`CODESCOPE_BASE_URL`、`CODESCOPE_MODEL`、`CODESCOPE_AGY_SESSION_MODE` 覆盖）。
 
 **安全与支持边界**：
 - `.codescope.json` **仅允许覆盖** `sharding`、`expert`、`context`、`scanner` 四个安全节；`api`、`dashboard`、`pricing`、`keepalive` 始终以全局配置为准，不会受仓库内文件影响。

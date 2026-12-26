@@ -1,4 +1,4 @@
-"""Antigravity CLI (`agy`) pure-context stream-json backend with per-module session reuse."""
+"""Antigravity CLI (`agy`) pure-context backend supporting ACP Anchor+Fork and stream-json session modes."""
 
 from __future__ import annotations
 
@@ -20,6 +20,20 @@ from pathlib import Path
 from typing import Any
 
 from codescope import get_data_dir
+from codescope.acp_client import (
+    _AGY_CHUNK_TARGET_BYTES,
+    _AGY_MAX_USER_MESSAGE_BYTES,
+    AcpError,
+    AcpForkCleaner,
+    AcpRpcError,
+    AcpTransportError,
+    AcpUnsupportedError,
+    _AgyAcpClient,
+    build_acp_anchor_messages,
+    build_acp_fork_messages,
+    extract_acp_usage,
+    split_utf8_chunks,
+)
 from codescope.config import (
     CodeScopeConfig,
     validate_agy_bin_path,
@@ -31,8 +45,6 @@ from codescope.workspace_state import STATUS_RUNNING, WorkspaceStateStore, norma
 logger = logging.getLogger("codescope.agy_backend")
 
 _STREAM_LINE_LIMIT = 16 * 1024 * 1024  # 16 MiB per NDJSON event line
-_AGY_MAX_USER_MESSAGE_BYTES = 160_000  # Stay safely under agy's ~190-200KB per-user-message truncation cap
-_AGY_CHUNK_TARGET_BYTES = 152_000
 _MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]*)\s+(.+?)\s*$")
 _GEMINI_512K_PREFIXES = ("gemini-4-", "gemini-helium", "gemini-pro-orchestrator")
 _ALLOWED_AGY_BASENAMES: frozenset[str] = frozenset({"agy", "agy.exe"})
@@ -40,6 +52,10 @@ _FORBIDDEN_SCRIPT_EXTS: frozenset[str] = frozenset({".cmd", ".bat", ".ps1", ".vb
 
 _SESSION_INVALID_MARKERS: tuple[str, ...] = (
     "session not found",
+    "unknown session",
+    "invalid session",
+    "session does not exist",
+    "session expired",
     "conversation not found",
     "conversation expired",
     "invalid conversation",
@@ -69,6 +85,8 @@ _TERMINAL_ERROR_MARKERS: tuple[str, ...] = (
 _TERMINAL_HTTP_RE = re.compile(r"\b(?:401|403|429)\b")
 _RETRYABLE_ERROR_MARKERS: tuple[str, ...] = (
     "stream closed",
+    "stdin is closed",
+    "stdout read error",
     "i/o error",
     "exited prematurely",
     "connection reset",
@@ -368,55 +386,6 @@ def build_agy_followup_prompt(
     )
 
 
-def split_utf8_chunks(text: str, max_bytes: int = _AGY_CHUNK_TARGET_BYTES) -> list[str]:
-    """Split text cleanly along line (or UTF-8 char) boundaries so every chunk is <= max_bytes UTF-8 bytes."""
-    if max_bytes <= 0:
-        return [text]
-    if len(text.encode("utf-8")) <= max_bytes:
-        return [text]
-
-    chunks: list[str] = []
-    cur: list[str] = []
-    cur_bytes = 0
-
-    for line in text.splitlines(keepends=True):
-        lb = len(line.encode("utf-8"))
-        if lb > max_bytes:
-            if cur:
-                chunks.append("".join(cur))
-                cur = []
-                cur_bytes = 0
-            # Hard-split an oversized single line cleanly on UTF-8 codepoint boundaries
-            raw_b = line.encode("utf-8")
-            pos = 0
-            total_b = len(raw_b)
-            while pos < total_b:
-                end = min(total_b, pos + max_bytes)
-                if end < total_b:
-                    while end > pos and (raw_b[end] & 0xC0) == 0x80:
-                        end -= 1
-                if end == pos:
-                    # Single UTF-8 codepoint exceeds max_bytes (e.g. max_bytes < 4): advance past full codepoint
-                    end = pos + 1
-                    while end < total_b and (raw_b[end] & 0xC0) == 0x80:
-                        end += 1
-                chunks.append(raw_b[pos:end].decode("utf-8"))
-                pos = end
-            continue
-
-        if cur and cur_bytes + lb > max_bytes:
-            chunks.append("".join(cur))
-            cur = [line]
-            cur_bytes = lb
-        else:
-            cur.append(line)
-            cur_bytes += lb
-
-    if cur:
-        chunks.append("".join(cur))
-    return chunks or [text]
-
-
 def build_agy_turn1_messages(
     assembled: AssembledPrompt,
     prompt_question: str,
@@ -587,6 +556,7 @@ class AgyTurnResult:
     completion_tokens: int = 0
     resumed_session: bool = False
     session_turn: int = 1
+    session_mode: str = "stream_json"
 
 
 _SESSION_DB_INIT_LOCK = threading.Lock()
@@ -603,8 +573,19 @@ class AgySessionStore:
         self._init_db()
 
     @staticmethod
-    def make_key(workspace_path: str | Path, module_id: str, model: str, agent: str) -> str:
-        return f"{_norm_ws(workspace_path)}::{module_id.strip()}::{model.strip()}::{agent.strip()}"
+    def make_key(
+        workspace_path: str | Path,
+        module_id: str,
+        model: str,
+        agent: str,
+        *,
+        mode: str = "stream_json",
+    ) -> str:
+        mode_clean = (mode or "stream_json").strip().lower()
+        base = f"{_norm_ws(workspace_path)}::{module_id.strip()}::{model.strip()}::{agent.strip()}"
+        if mode_clean == "acp_fork":
+            return f"acp_fork::{base}"
+        return base
 
     @contextmanager
     def _session(self) -> Iterator[sqlite3.Connection]:
@@ -713,14 +694,82 @@ class AgySessionStore:
         except sqlite3.Error as exc:
             logger.debug("Failed to delete from agy_sessions.db: %s", exc)
 
+    def delete_if_matches(self, session_key: str, conversation_id: str) -> None:
+        try:
+            with self._session() as conn:
+                conn.execute(
+                    "DELETE FROM agy_sessions WHERE session_key = ? AND conversation_id = ?",
+                    (session_key, conversation_id),
+                )
+        except sqlite3.Error as exc:
+            logger.debug("Failed to conditionally delete from agy_sessions.db: %s", exc)
+
+    def touch_anchor(self, session_key: str, conversation_id: str, last_used_at: float) -> None:
+        try:
+            with self._session() as conn:
+                conn.execute(
+                    "UPDATE agy_sessions SET last_used_at = ? WHERE session_key = ? AND conversation_id = ?",
+                    (float(last_used_at), session_key, conversation_id),
+                )
+        except sqlite3.Error as exc:
+            logger.debug("Failed to touch anchor in agy_sessions.db: %s", exc)
+
+    def list_workspace_conversation_ids(
+        self,
+        workspace_path: str | Path,
+        *,
+        mode: str | None = None,
+    ) -> list[str]:
+        """Return validated persisted conversation IDs for `workspace_path` (all modes or filtered by `mode`)."""
+        ws_norm = _norm_ws(workspace_path)
+        legacy_prefix = f"{ws_norm}::"
+        acp_prefix = f"acp_fork::{ws_norm}::"
+        mode_clean = (mode or "").strip().lower()
+        try:
+            with self._session() as conn:
+                if mode_clean == "acp_fork":
+                    rows = conn.execute(
+                        "SELECT conversation_id FROM agy_sessions WHERE substr(session_key, 1, ?) = ?",
+                        (len(acp_prefix), acp_prefix),
+                    ).fetchall()
+                elif mode_clean == "stream_json":
+                    rows = conn.execute(
+                        "SELECT conversation_id FROM agy_sessions WHERE substr(session_key, 1, ?) = ?",
+                        (len(legacy_prefix), legacy_prefix),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT conversation_id FROM agy_sessions WHERE substr(session_key, 1, ?) = ? OR substr(session_key, 1, ?) = ?",
+                        (len(legacy_prefix), legacy_prefix, len(acp_prefix), acp_prefix),
+                    ).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("Failed to list workspace conversation IDs from agy_sessions.db: %s", exc)
+            return []
+
+        ids: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            raw_cid = str(row["conversation_id"] or "").strip()
+            if not raw_cid or raw_cid in seen:
+                continue
+            try:
+                cid = validate_agy_identifier(raw_cid, field_name="conversation_id", allow_empty=False)
+            except ValueError:
+                continue
+            seen.add(cid)
+            ids.append(cid)
+        return ids
+
     def delete_workspace(self, workspace_path: str | Path) -> int:
-        """Delete all persisted agy session rows belonging to `workspace_path`."""
-        ws_prefix = f"{_norm_ws(workspace_path)}::"
+        """Delete all persisted agy session rows (both stream_json and acp_fork) belonging to `workspace_path`."""
+        ws_norm = _norm_ws(workspace_path)
+        legacy_prefix = f"{ws_norm}::"
+        acp_prefix = f"acp_fork::{ws_norm}::"
         try:
             with self._session() as conn:
                 cur = conn.execute(
-                    "DELETE FROM agy_sessions WHERE substr(session_key, 1, ?) = ?",
-                    (len(ws_prefix), ws_prefix),
+                    "DELETE FROM agy_sessions WHERE substr(session_key, 1, ?) = ? OR substr(session_key, 1, ?) = ?",
+                    (len(legacy_prefix), legacy_prefix, len(acp_prefix), acp_prefix),
                 )
                 return int(cur.rowcount or 0)
         except sqlite3.Error as exc:
@@ -1091,19 +1140,48 @@ class _PoolEntry:
     refs: int = 0
 
 
-class AgyWorkerPool:
-    """Manages warm stream-json workers on a dedicated daemon event loop for cross-thread reuse."""
+@dataclass
+class _AnchorLockEntry:
+    lock: asyncio.Lock
+    refs: int = 0
 
-    def __init__(self, *, reaper_interval_seconds: float = 30.0) -> None:
+
+class _WorkspaceStoppedError(RuntimeError):
+    """Internal control-flow signal when a workspace transitions to stopped mid-operation."""
+
+
+class AgyWorkerPool:
+    """Manages workspace-scoped ACP clients and warm stream-json workers on a dedicated daemon event loop."""
+
+    def __init__(
+        self,
+        *,
+        reaper_interval_seconds: float = 30.0,
+        fork_cleanup_delay_seconds: float = 2.0,
+        fork_cleanup_batch_size: int = 8,
+    ) -> None:
         self._guard = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._reaper_interval = max(1.0, float(reaper_interval_seconds))
         self._idle_close_seconds: float = 2400.0
-        # Lock-guarded registry of ALL spawned workers (including in-flight Turn-1/resume/probe workers)
+        # Lock-guarded registries of ALL spawned workers & ACP clients
         self._active_workers: set[_AgyStreamWorker] = set()
-        # Accessed strictly on self._loop: pool_key -> _PoolEntry
+        self._active_acp_clients: set[_AgyAcpClient] = set()
+        # Accessed strictly on self._loop:
+        # stream_json: pool_key -> _PoolEntry
         self._entries: dict[str, _PoolEntry] = {}
+        # acp_fork: (data_dir_key, workspace_key, agy_bin, agent_name) -> _AgyAcpClient
+        self._acp_clients: dict[tuple[str, str, str, str], _AgyAcpClient] = {}
+        # acp_fork singleflight anchor creation/validation locks: (data_dir_key::session_key) -> _AnchorLockEntry
+        self._anchor_locks: dict[str, _AnchorLockEntry] = {}
+        # Binaries confirmed unsupported for ACP fork (auto-fallback to stream_json without re-probing every call)
+        self._acp_unsupported_bins: set[str] = set()
+        self._fork_cleaner = AcpForkCleaner(
+            flush_delay_seconds=fork_cleanup_delay_seconds,
+            batch_size=fork_cleanup_batch_size,
+            exec_prefix_fn=lambda b: _build_agy_exec_prefix(b),
+        )
         self._reaper_task: asyncio.Task[None] | None = None
 
     def _register_worker(self, worker: _AgyStreamWorker) -> None:
@@ -1113,6 +1191,14 @@ class AgyWorkerPool:
     def _unregister_worker(self, worker: _AgyStreamWorker) -> None:
         with self._guard:
             self._active_workers.discard(worker)
+
+    def _register_acp_client(self, client: _AgyAcpClient) -> None:
+        with self._guard:
+            self._active_acp_clients.add(client)
+
+    def _unregister_acp_client(self, client: _AgyAcpClient) -> None:
+        with self._guard:
+            self._active_acp_clients.discard(client)
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._guard:
@@ -1194,10 +1280,81 @@ class AgyWorkerPool:
             ):
                 self._entries.pop(pool_key, None)
 
+    @asynccontextmanager
+    async def _acquire_anchor_lock_on_loop(self, lock_key: str) -> AsyncIterator[None]:
+        entry = self._anchor_locks.get(lock_key)
+        if entry is None:
+            entry = _AnchorLockEntry(lock=asyncio.Lock(), refs=0)
+            self._anchor_locks[lock_key] = entry
+        entry.refs += 1
+        acquired = False
+        try:
+            await entry.lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                entry.lock.release()
+            entry.refs -= 1
+            if (
+                entry.refs == 0
+                and not entry.lock.locked()
+                and self._anchor_locks.get(lock_key) is entry
+            ):
+                self._anchor_locks.pop(lock_key, None)
+
+    def _enqueue_cleanup_on_loop(
+        self,
+        agy_bin: str,
+        session_ids: list[str],
+        *,
+        cwd: Path | None = None,
+    ) -> int:
+        if not session_ids or not agy_bin:
+            return 0
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._loop
+        return self._fork_cleaner.enqueue(agy_bin, session_ids, cwd=cwd, loop=loop)
+
+    def enqueue_cleanup(
+        self,
+        agy_bin: str,
+        session_ids: list[str],
+        *,
+        data_dir: Path | None = None,
+    ) -> int:
+        """Thread-safe submission of ephemeral fork or retired anchor IDs to the async batch cleaner."""
+        if not session_ids or not agy_bin:
+            return 0
+        clean_cwd = _ensure_clean_agy_cwd(data_dir) if data_dir is not None else None
+        pool_loop = self._ensure_loop()
+        return self._fork_cleaner.enqueue(agy_bin, session_ids, cwd=clean_cwd, loop=pool_loop)
+
+    async def flush_fork_cleaner(self, *, timeout_seconds: float = 15.0) -> int:
+        """Immediately flush any queued ACP fork/anchor session cleanups."""
+        with self._guard:
+            has_loop = self._loop is not None and not self._loop.is_closed()
+        if has_loop:
+            return int(await self._submit(self._fork_cleaner.flush(timeout_seconds=timeout_seconds)))
+        return await self._fork_cleaner.flush(timeout_seconds=timeout_seconds)
+
     async def _reap_idle_on_loop(self, idle_seconds: float) -> int:
         now = time.monotonic()
         running_cache: dict[str, set[str] | None] = {}
-        to_close: list[_AgyStreamWorker] = []
+        to_close: list[Any] = []
+
+        def _is_ws_inactive(data_dir: Path | None, data_dir_key: str, workspace_key: str) -> bool:
+            if data_dir is None:
+                return False
+            if data_dir_key not in running_cache:
+                running_cache[data_dir_key] = WorkspaceStateStore.list_status_keys_if_exists(
+                    data_dir, STATUS_RUNNING
+                )
+            running_keys = running_cache[data_dir_key]
+            return running_keys is not None and workspace_key not in running_keys
+
         for key, entry in list(self._entries.items()):
             if entry.refs > 0 or entry.lock.locked():
                 continue
@@ -1205,23 +1362,24 @@ class AgyWorkerPool:
             if worker is None:
                 self._entries.pop(key, None)
                 continue
-            ws_inactive = False
-            if worker.data_dir is not None:
-                cache_k = worker.data_dir_key
-                if cache_k not in running_cache:
-                    running_cache[cache_k] = WorkspaceStateStore.list_status_keys_if_exists(
-                        worker.data_dir, STATUS_RUNNING
-                    )
-                running_keys = running_cache[cache_k]
-                if running_keys is not None:
-                    ws_inactive = worker.workspace_key not in running_keys
+            ws_inactive = _is_ws_inactive(worker.data_dir, worker.data_dir_key, worker.workspace_key)
             is_idle_expired = idle_seconds > 0 and (now - worker.last_used_at) >= idle_seconds
             if not worker.alive or ws_inactive or is_idle_expired:
                 entry.worker = None
                 self._entries.pop(key, None)
                 to_close.append(worker)
+
+        for ckey, client in list(self._acp_clients.items()):
+            if client.has_in_flight:
+                continue
+            ws_inactive = _is_ws_inactive(client.data_dir, client.data_dir_key, client.workspace_key)
+            is_idle_expired = idle_seconds > 0 and (now - client.last_used_at) >= idle_seconds
+            if not client.alive or ws_inactive or is_idle_expired:
+                self._acp_clients.pop(ckey, None)
+                to_close.append(client)
+
         if to_close:
-            await asyncio.gather(*(w.close() for w in to_close), return_exceptions=True)
+            await asyncio.gather(*(obj.close() for obj in to_close), return_exceptions=True)
         return len(to_close)
 
     async def reap_idle(self, idle_seconds: float) -> int:
@@ -1236,20 +1394,28 @@ class AgyWorkerPool:
         *,
         data_dir: Path | None = None,
     ) -> int:
-        """Thread-safe live count of active warm workers belonging to `workspace_path`."""
+        """Thread-safe live count of active warm workers & ACP clients belonging to `workspace_path`."""
         ws_norm = _norm_ws(workspace_path)
         dd_norm = _norm_ws(data_dir) if data_dir is not None else None
         with self._guard:
-            return sum(
+            stream_count = sum(
                 1
                 for w in self._active_workers
                 if w.alive
                 and w.workspace_key == ws_norm
                 and (dd_norm is None or w.data_dir_key == dd_norm)
             )
+            acp_count = sum(
+                1
+                for c in self._active_acp_clients
+                if c.alive
+                and c.workspace_key == ws_norm
+                and (dd_norm is None or c.data_dir_key == dd_norm)
+            )
+            return stream_count + acp_count
 
     async def _close_workspace_workers_on_loop(self, ws_norm: str, dd_norm: str | None) -> int:
-        to_close: list[_AgyStreamWorker] = []
+        to_close: list[Any] = []
         for key, entry in list(self._entries.items()):
             worker = entry.worker
             if worker is not None:
@@ -1267,6 +1433,13 @@ class AgyWorkerPool:
                 self._entries.pop(key, None)
             if worker is not None:
                 to_close.append(worker)
+
+        for ckey, client in list(self._acp_clients.items()):
+            c_dd, c_ws, _, _ = ckey
+            if c_ws == ws_norm and (dd_norm is None or c_dd == dd_norm):
+                self._acp_clients.pop(ckey, None)
+                to_close.append(client)
+
         with self._guard:
             for w in list(self._active_workers):
                 if (
@@ -1275,9 +1448,17 @@ class AgyWorkerPool:
                     and w not in to_close
                 ):
                     to_close.append(w)
-        live_count = sum(1 for w in to_close if w.alive)
+            for c in list(self._active_acp_clients):
+                if (
+                    c.workspace_key == ws_norm
+                    and (dd_norm is None or c.data_dir_key == dd_norm)
+                    and c not in to_close
+                ):
+                    to_close.append(c)
+
+        live_count = sum(1 for obj in to_close if obj.alive)
         if to_close:
-            await asyncio.gather(*(w.close(force=True) for w in to_close), return_exceptions=True)
+            await asyncio.gather(*(obj.close(force=True) for obj in to_close), return_exceptions=True)
         return live_count
 
     async def close_workspace_workers(
@@ -1286,7 +1467,7 @@ class AgyWorkerPool:
         *,
         data_dir: Path | None = None,
     ) -> int:
-        """Immediately close all live warm workers belonging to `workspace_path` without stopping the pool loop."""
+        """Immediately close all live warm workers & ACP clients belonging to `workspace_path`."""
         with self._guard:
             if self._loop is None or self._loop.is_closed():
                 return 0
@@ -1295,7 +1476,7 @@ class AgyWorkerPool:
         return int(await self._submit(self._close_workspace_workers_on_loop(ws_norm, dd_norm)))
 
     async def close_all_workers(self, *, data_dir: Path | None = None) -> int:
-        """Immediately close all live warm workers (optionally scoped to `data_dir`) while keeping the pool loop ready."""
+        """Immediately close all live warm workers & ACP clients while keeping the pool loop ready."""
         with self._guard:
             if self._loop is None or self._loop.is_closed():
                 return 0
@@ -1303,7 +1484,7 @@ class AgyWorkerPool:
         return int(await self._submit(self._close_all_on_loop(dd_norm=dd_norm)))
 
     async def _close_all_on_loop(self, *, dd_norm: str | None = None) -> int:
-        to_close: list[_AgyStreamWorker] = []
+        to_close: list[Any] = []
         for key, entry in list(self._entries.items()):
             worker = entry.worker
             if dd_norm is not None:
@@ -1319,13 +1500,30 @@ class AgyWorkerPool:
                 self._entries.pop(key, None)
             if worker is not None:
                 to_close.append(worker)
+
+        for ckey, client in list(self._acp_clients.items()):
+            c_dd = ckey[0]
+            if dd_norm is not None and c_dd != dd_norm:
+                continue
+            self._acp_clients.pop(ckey, None)
+            to_close.append(client)
+
         with self._guard:
             for w in list(self._active_workers):
                 if (dd_norm is None or w.data_dir_key == dd_norm) and w not in to_close:
                     to_close.append(w)
-        live_count = sum(1 for w in to_close if w.alive)
+            for c in list(self._active_acp_clients):
+                if (dd_norm is None or c.data_dir_key == dd_norm) and c not in to_close:
+                    to_close.append(c)
+
+        live_count = sum(1 for obj in to_close if obj.alive)
         if to_close:
-            await asyncio.gather(*(w.close(force=True) for w in to_close), return_exceptions=True)
+            await asyncio.gather(*(obj.close(force=True) for obj in to_close), return_exceptions=True)
+        if dd_norm is None:
+            try:
+                await self._fork_cleaner.flush(timeout_seconds=5.0)
+            except Exception as exc:
+                logger.debug("Best-effort fork cleaner flush on close_all failed: %s", exc)
         return live_count
 
     async def close_current_loop_workers(self) -> None:
@@ -1351,11 +1549,21 @@ class AgyWorkerPool:
             self._thread = None
             workers = list(self._active_workers)
             self._active_workers.clear()
+            acp_clients = list(self._active_acp_clients)
+            self._active_acp_clients.clear()
         for worker in workers:
             worker.kill_sync()
+        for client in acp_clients:
+            client.kill_sync()
+        try:
+            self._fork_cleaner.flush_sync(timeout_seconds=3.0)
+        except Exception:
+            pass
         if loop is not None and not loop.is_closed():
             def _stop_on_loop() -> None:
                 self._entries.clear()
+                self._acp_clients.clear()
+                self._anchor_locks.clear()
                 loop.stop()
 
             try:
@@ -1364,6 +1572,155 @@ class AgyWorkerPool:
                 pass
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+
+    async def _get_acp_client_on_loop(
+        self,
+        *,
+        data_dir: Path,
+        dd_norm: str,
+        ws_norm: str,
+        agy_bin: str,
+        agent_name: str,
+        clean_cwd: Path,
+        timeout_seconds: float,
+    ) -> _AgyAcpClient:
+        client_key = (dd_norm, ws_norm, agy_bin, agent_name)
+        client = self._acp_clients.get(client_key)
+        if client is not None and client._closed:
+            self._acp_clients.pop(client_key, None)
+            client = None
+        if client is None:
+            client = _AgyAcpClient(
+                agy_bin=agy_bin,
+                cwd=clean_cwd,
+                agent=agent_name,
+                workspace_key=ws_norm,
+                data_dir=data_dir,
+                data_dir_key=dd_norm,
+                exec_prefix_fn=lambda b: _build_agy_exec_prefix(b),
+                on_register=self._register_acp_client,
+                on_unregister=self._unregister_acp_client,
+            )
+            self._acp_clients[client_key] = client
+        try:
+            await client.ensure_initialized(timeout_seconds=min(float(timeout_seconds), 30.0))
+        except BaseException:
+            if self._acp_clients.get(client_key) is client:
+                self._acp_clients.pop(client_key, None)
+            raise
+        return client
+
+    async def _discard_acp_client_on_loop(
+        self,
+        client_key: tuple[str, str, str, str],
+        client: _AgyAcpClient,
+    ) -> None:
+        if self._acp_clients.get(client_key) is client:
+            self._acp_clients.pop(client_key, None)
+        try:
+            await client.close(force=True)
+        except Exception:
+            pass
+
+    async def _ensure_anchor_on_loop(
+        self,
+        *,
+        client: _AgyAcpClient,
+        store: AgySessionStore,
+        skey: str,
+        lock_key: str,
+        workspace_root: Path,
+        module_id: str,
+        model_name: str,
+        agent_name: str,
+        assembled: AssembledPrompt,
+        prefix_hash: str,
+        config: CodeScopeConfig,
+        data_dir: Path,
+        agy_bin: str,
+        clean_cwd: Path,
+        force_recreate: bool = False,
+        invalid_anchor_id: str = "",
+    ) -> tuple[str, bool, float, int, int, int]:
+        """Singleflight anchor creation/validation carrying ONLY Layer 1-3; releases lock before forking."""
+        async with self._acquire_anchor_lock_on_loop(lock_key):
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                raise _WorkspaceStoppedError("Workspace stopped; request aborted.")
+
+            saved = store.get(skey)
+            if (
+                saved is not None
+                and saved.prefix_hash == prefix_hash
+                and bool(saved.conversation_id)
+                and not (force_recreate and saved.conversation_id == invalid_anchor_id)
+            ):
+                return saved.conversation_id, False, 0.0, 0, 0, 0
+
+            old_anchor_id = saved.conversation_id if saved is not None else ""
+            anchor_messages = build_acp_anchor_messages(assembled)
+            anchor_id = await client.create_session(
+                model_name,
+                timeout_seconds=min(float(config.api.timeout_seconds), 60.0),
+            )
+            seed_llm_ms = 0.0
+            seed_pt = 0
+            seed_ct = 0
+            seed_ot = 0
+            seed_ok = False
+            try:
+                deadline = time.monotonic() + max(5.0, float(config.api.timeout_seconds))
+                for idx, msg in enumerate(anchor_messages):
+                    if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                        raise _WorkspaceStoppedError("Workspace stopped during anchor seeding.")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        raise AcpTransportError(
+                            f"agy ACP timed out seeding anchor chunk {idx + 1}/{len(anchor_messages)} ({config.api.timeout_seconds:.0f}s budget)",
+                            is_timeout=True,
+                        )
+                    pr = await client.prompt(anchor_id, msg, timeout_seconds=remaining)
+                    seed_llm_ms += pr.llm_ms
+                    seed_pt += pr.prompt_tokens
+                    seed_ct += pr.cached_tokens
+                    seed_ot += pr.completion_tokens
+
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    raise _WorkspaceStoppedError("Workspace stopped during anchor seeding.")
+
+                store.upsert(
+                    AgySessionRecord(
+                        session_key=skey,
+                        workspace_path=str(workspace_root),
+                        module_id=module_id,
+                        model=model_name,
+                        agent=agent_name,
+                        conversation_id=anchor_id,
+                        prefix_hash=prefix_hash,
+                        layer4_hash="",
+                        turn_count=0,
+                        mutation_seq=(saved.mutation_seq + 1) if saved is not None else 1,
+                        last_used_at=time.time(),
+                    )
+                )
+                seed_ok = True
+            finally:
+                if not seed_ok:
+                    try:
+                        await asyncio.shield(client.close_session(anchor_id))
+                    except BaseException:
+                        pass
+                    if config.api.agy_cleanup_forks:
+                        self._enqueue_cleanup_on_loop(agy_bin, [anchor_id], cwd=clean_cwd)
+
+            if old_anchor_id and old_anchor_id != anchor_id:
+                try:
+                    await asyncio.shield(client.close_session(old_anchor_id))
+                except BaseException:
+                    pass
+                if config.api.agy_cleanup_forks:
+                    self._enqueue_cleanup_on_loop(agy_bin, [old_anchor_id], cwd=clean_cwd)
+
+            return anchor_id, True, seed_llm_ms, seed_pt, seed_ct, seed_ot
 
     async def run_module_turn(
         self,
@@ -1419,8 +1776,330 @@ class AgyWorkerPool:
 
         self._idle_close_seconds = float(config.api.agy_idle_close_seconds)
 
+        if (
+            config.api.agy_session_mode == "acp_fork"
+            and agy_bin not in self._acp_unsupported_bins
+        ):
+            try:
+                return await self._run_acp_fork_turn_on_loop(
+                    agy_bin=agy_bin,
+                    agent_name=agent_name,
+                    model_name=model_name,
+                    workspace_root=workspace_root,
+                    module_id=module_id,
+                    assembled=assembled,
+                    prompt_question=prompt_question,
+                    config=config,
+                    data_dir=data_dir,
+                )
+            except AcpUnsupportedError as exc:
+                logger.warning(
+                    "agy_cli ACP fork unsupported for %s (%s); falling back to stream_json.",
+                    agy_bin,
+                    exc,
+                )
+                self._acp_unsupported_bins.add(agy_bin)
+
+        return await self._run_stream_json_turn_on_loop(
+            agy_bin=agy_bin,
+            agent_name=agent_name,
+            model_name=model_name,
+            workspace_root=workspace_root,
+            module_id=module_id,
+            assembled=assembled,
+            prompt_question=prompt_question,
+            config=config,
+            data_dir=data_dir,
+            keep_warm=keep_warm,
+        )
+
+    async def _run_acp_fork_turn_on_loop(
+        self,
+        *,
+        agy_bin: str,
+        agent_name: str,
+        model_name: str,
+        workspace_root: Path,
+        module_id: str,
+        assembled: AssembledPrompt,
+        prompt_question: str,
+        config: CodeScopeConfig,
+        data_dir: Path,
+    ) -> AgyTurnResult:
         store = AgySessionStore(data_dir=data_dir)
-        skey = store.make_key(workspace_root, module_id, model_name, agent_name)
+        skey = store.make_key(workspace_root, module_id, model_name, agent_name, mode="acp_fork")
+        ws_norm = _norm_ws(workspace_root)
+        dd_norm = _norm_ws(data_dir)
+        lock_key = self._make_pool_key(data_dir, skey)
+        client_key = (dd_norm, ws_norm, agy_bin, agent_name)
+        prefix_hash = _sha256_text(assembled.prefix_1_2_3)
+        clean_cwd = _ensure_clean_agy_cwd(data_dir)
+        fork_messages = build_acp_fork_messages(assembled, prompt_question)
+
+        if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+            existing_client = self._acp_clients.get(client_key)
+            if existing_client is not None:
+                await self._discard_acp_client_on_loop(client_key, existing_client)
+            return AgyTurnResult(
+                ok=False,
+                text="",
+                error_message="Workspace stopped; request aborted.",
+                session_mode="acp_fork",
+            )
+
+        total_llm_ms = 0.0
+        total_pt = 0
+        total_ct = 0
+        total_ot = 0
+        retries = max(0, int(config.api.max_retries))
+        retry_attempt = 0
+        anchor_rebuilt_once = False
+        invalid_anchor_id = ""
+        last_anchor_id = ""
+
+        while True:
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    conversation_id=last_anchor_id,
+                    error_message="Workspace stopped; request aborted.",
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    session_mode="acp_fork",
+                )
+
+            client: _AgyAcpClient | None = None
+            fork_id = ""
+            anchor_id = ""
+            seeded_now = False
+            try:
+                client = await self._get_acp_client_on_loop(
+                    data_dir=data_dir,
+                    dd_norm=dd_norm,
+                    ws_norm=ws_norm,
+                    agy_bin=agy_bin,
+                    agent_name=agent_name,
+                    clean_cwd=clean_cwd,
+                    timeout_seconds=config.api.timeout_seconds,
+                )
+
+                anchor_id, seeded_now, seed_ms, seed_pt, seed_ct, seed_ot = await self._ensure_anchor_on_loop(
+                    client=client,
+                    store=store,
+                    skey=skey,
+                    lock_key=lock_key,
+                    workspace_root=workspace_root,
+                    module_id=module_id,
+                    model_name=model_name,
+                    agent_name=agent_name,
+                    assembled=assembled,
+                    prefix_hash=prefix_hash,
+                    config=config,
+                    data_dir=data_dir,
+                    agy_bin=agy_bin,
+                    clean_cwd=clean_cwd,
+                    force_recreate=bool(invalid_anchor_id),
+                    invalid_anchor_id=invalid_anchor_id,
+                )
+                last_anchor_id = anchor_id
+                invalid_anchor_id = ""
+                total_llm_ms += seed_ms
+                total_pt += seed_pt
+                total_ct += seed_ct
+                total_ot += seed_ot
+
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    return AgyTurnResult(
+                        ok=False,
+                        text="",
+                        conversation_id=anchor_id,
+                        error_message="Workspace stopped; request aborted.",
+                        llm_ms=total_llm_ms,
+                        prompt_tokens=total_pt,
+                        cached_tokens=total_ct,
+                        completion_tokens=total_ot,
+                        session_mode="acp_fork",
+                    )
+
+                # Lock-free concurrent fork + prompt execution
+                try:
+                    fork_id = await client.fork_session(
+                        anchor_id,
+                        model_name,
+                        timeout_seconds=min(float(config.api.timeout_seconds), 60.0),
+                    )
+                    deadline = time.monotonic() + max(5.0, float(config.api.timeout_seconds))
+                    last_text = ""
+                    for idx, msg in enumerate(fork_messages):
+                        if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                            return AgyTurnResult(
+                                ok=False,
+                                text="",
+                                conversation_id=anchor_id,
+                                error_message="Workspace stopped during request.",
+                                llm_ms=total_llm_ms,
+                                prompt_tokens=total_pt,
+                                cached_tokens=total_ct,
+                                completion_tokens=total_ot,
+                                session_mode="acp_fork",
+                            )
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.5:
+                            raise AcpTransportError(
+                                f"agy ACP timed out during fork chunk {idx + 1}/{len(fork_messages)} ({config.api.timeout_seconds:.0f}s budget)",
+                                is_timeout=True,
+                            )
+                        pr = await client.prompt(fork_id, msg, timeout_seconds=remaining)
+                        total_llm_ms += pr.llm_ms
+                        total_pt += pr.prompt_tokens
+                        total_ct += pr.cached_tokens
+                        total_ot += pr.completion_tokens
+                        last_text = pr.text
+                finally:
+                    if fork_id:
+                        try:
+                            await asyncio.shield(client.close_session(fork_id))
+                        except BaseException:
+                            pass
+                        if config.api.agy_cleanup_forks:
+                            self._enqueue_cleanup_on_loop(agy_bin, [fork_id], cwd=clean_cwd)
+
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    return AgyTurnResult(
+                        ok=False,
+                        text="",
+                        conversation_id=anchor_id,
+                        error_message="Workspace stopped during request.",
+                        llm_ms=total_llm_ms,
+                        prompt_tokens=total_pt,
+                        cached_tokens=total_ct,
+                        completion_tokens=total_ot,
+                        session_mode="acp_fork",
+                    )
+
+                store.touch_anchor(skey, anchor_id, time.time())
+                return AgyTurnResult(
+                    ok=True,
+                    text=last_text,
+                    conversation_id=anchor_id,
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    resumed_session=not seeded_now,
+                    session_turn=0,
+                    session_mode="acp_fork",
+                )
+            except _WorkspaceStoppedError as exc:
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    conversation_id=last_anchor_id,
+                    error_message=str(exc),
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    session_mode="acp_fork",
+                )
+            except AcpUnsupportedError:
+                raise
+            except AcpError as exc:
+                if exc.orphan_session_id and config.api.agy_cleanup_forks:
+                    self._enqueue_cleanup_on_loop(agy_bin, [exc.orphan_session_id], cwd=clean_cwd)
+
+                if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                    return AgyTurnResult(
+                        ok=False,
+                        text="",
+                        conversation_id=last_anchor_id,
+                        error_message="Workspace stopped during request.",
+                        llm_ms=total_llm_ms,
+                        prompt_tokens=total_pt,
+                        cached_tokens=total_ct,
+                        completion_tokens=total_ot,
+                        session_mode="acp_fork",
+                    )
+
+                err_msg = str(exc) or exc.__class__.__name__
+                if isinstance(exc, AcpRpcError) and exc.code == -32601 and not fork_id:
+                    raise AcpUnsupportedError(f"agy ACP fork method unsupported: {err_msg}") from exc
+
+                is_anchor_missing = (
+                    bool(anchor_id)
+                    and not fork_id
+                    and not anchor_rebuilt_once
+                    and (
+                        _is_session_invalid_error(err_msg)
+                        or (isinstance(exc, AcpRpcError) and "not found" in err_msg.lower())
+                    )
+                )
+                if is_anchor_missing:
+                    logger.warning(
+                        "agy_cli ACP anchor %s invalid for %s (%s); rebuilding anchor and retrying once.",
+                        anchor_id,
+                        module_id,
+                        err_msg,
+                    )
+                    anchor_rebuilt_once = True
+                    invalid_anchor_id = anchor_id
+                    continue
+
+                is_transport_broken = (
+                    client is not None
+                    and (
+                        not client.alive
+                        or (isinstance(exc, AcpTransportError) and not exc.is_timeout)
+                    )
+                )
+                if is_transport_broken and client is not None:
+                    await self._discard_acp_client_on_loop(client_key, client)
+
+                if retry_attempt < retries and _is_retryable_agy_error(err_msg):
+                    delay = min(30.0, max(0.05, float(config.api.retry_base_seconds) * (2**retry_attempt)))
+                    retry_attempt += 1
+                    logger.warning(
+                        "agy_cli ACP transient error for %s (%s); retrying in %.2fs (attempt %d/%d)",
+                        module_id,
+                        err_msg,
+                        delay,
+                        retry_attempt,
+                        retries,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    conversation_id=last_anchor_id,
+                    error_message=err_msg,
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    session_mode="acp_fork",
+                )
+
+    async def _run_stream_json_turn_on_loop(
+        self,
+        *,
+        agy_bin: str,
+        agent_name: str,
+        model_name: str,
+        workspace_root: Path,
+        module_id: str,
+        assembled: AssembledPrompt,
+        prompt_question: str,
+        config: CodeScopeConfig,
+        data_dir: Path,
+        keep_warm: bool = True,
+    ) -> AgyTurnResult:
+        store = AgySessionStore(data_dir=data_dir)
+        skey = store.make_key(workspace_root, module_id, model_name, agent_name, mode="stream_json")
         pool_key = self._make_pool_key(data_dir, skey)
         ws_norm = _norm_ws(workspace_root)
         dd_norm = _norm_ws(data_dir)
@@ -1695,6 +2374,7 @@ class AgyWorkerPool:
         assembled: AssembledPrompt,
         config: CodeScopeConfig,
         data_dir: Path,
+        allow_cold_init: bool = False,
     ) -> AgyTurnResult:
         return await self._submit(
             self._probe_module_cache_on_loop(
@@ -1703,6 +2383,7 @@ class AgyWorkerPool:
                 assembled=assembled,
                 config=config,
                 data_dir=data_dir,
+                allow_cold_init=allow_cold_init,
             )
         )
 
@@ -1714,8 +2395,9 @@ class AgyWorkerPool:
         assembled: AssembledPrompt,
         config: CodeScopeConfig,
         data_dir: Path,
+        allow_cold_init: bool = False,
     ) -> AgyTurnResult:
-        """Send a minimal keep-alive probe reusing the live warm worker when available, else `--conversation`."""
+        """Probe or warm a module's prefix cache using ACP Anchor+Fork or stream-json."""
         agy_bin = resolve_agy_binary(config.api.agy_bin)
         if not agy_bin:
             return AgyTurnResult(ok=False, text="", error_message="Antigravity CLI (`agy`) not found.")
@@ -1730,8 +2412,336 @@ class AgyWorkerPool:
         except ValueError as exc:
             return AgyTurnResult(ok=False, text="", error_message=str(exc))
 
+        self._idle_close_seconds = float(config.api.agy_idle_close_seconds)
+
+        if (
+            config.api.agy_session_mode == "acp_fork"
+            and agy_bin not in self._acp_unsupported_bins
+        ):
+            try:
+                return await self._probe_acp_fork_cache_on_loop(
+                    agy_bin=agy_bin,
+                    agent_name=agent_name,
+                    model_name=model_name,
+                    workspace_root=workspace_root,
+                    module_id=module_id,
+                    assembled=assembled,
+                    config=config,
+                    data_dir=data_dir,
+                    allow_cold_init=allow_cold_init,
+                )
+            except AcpUnsupportedError as exc:
+                logger.warning(
+                    "agy_cli ACP fork unsupported for %s during probe (%s); falling back to stream_json.",
+                    agy_bin,
+                    exc,
+                )
+                self._acp_unsupported_bins.add(agy_bin)
+
+        if allow_cold_init:
+            return await self._run_stream_json_turn_on_loop(
+                agy_bin=agy_bin,
+                agent_name=agent_name,
+                model_name=model_name,
+                workspace_root=workspace_root,
+                module_id=module_id,
+                assembled=assembled,
+                prompt_question="Reply with OK only.",
+                config=config,
+                data_dir=data_dir,
+                keep_warm=True,
+            )
+
+        return await self._probe_stream_json_cache_on_loop(
+            agy_bin=agy_bin,
+            agent_name=agent_name,
+            model_name=model_name,
+            workspace_root=workspace_root,
+            module_id=module_id,
+            assembled=assembled,
+            config=config,
+            data_dir=data_dir,
+        )
+
+    async def _probe_acp_fork_cache_on_loop(
+        self,
+        *,
+        agy_bin: str,
+        agent_name: str,
+        model_name: str,
+        workspace_root: Path,
+        module_id: str,
+        assembled: AssembledPrompt,
+        config: CodeScopeConfig,
+        data_dir: Path,
+        allow_cold_init: bool = False,
+    ) -> AgyTurnResult:
         store = AgySessionStore(data_dir=data_dir)
-        skey = store.make_key(workspace_root, module_id, model_name, agent_name)
+        skey = store.make_key(workspace_root, module_id, model_name, agent_name, mode="acp_fork")
+        ws_norm = _norm_ws(workspace_root)
+        dd_norm = _norm_ws(data_dir)
+        lock_key = self._make_pool_key(data_dir, skey)
+        client_key = (dd_norm, ws_norm, agy_bin, agent_name)
+        prefix_hash = _sha256_text(assembled.prefix_1_2_3)
+        clean_cwd = _ensure_clean_agy_cwd(data_dir)
+
+        if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+            existing_client = self._acp_clients.get(client_key)
+            if existing_client is not None:
+                await self._discard_acp_client_on_loop(client_key, existing_client)
+            return AgyTurnResult(
+                ok=False,
+                text="",
+                error_message="Workspace stopped; probe aborted.",
+                session_mode="acp_fork",
+            )
+
+        saved = store.get(skey)
+        has_matching_anchor = (
+            saved is not None and bool(saved.conversation_id) and saved.prefix_hash == prefix_hash
+        )
+        if not has_matching_anchor and not allow_cold_init:
+            return AgyTurnResult(
+                ok=False,
+                text="",
+                error_message="No matching warm agy anchor for keep-alive probe (baseline changed or not yet queried).",
+                session_mode="acp_fork",
+            )
+
+        client: _AgyAcpClient | None = None
+        fork_id = ""
+        anchor_id = saved.conversation_id if has_matching_anchor and saved is not None else ""
+        total_llm_ms = 0.0
+        total_pt = 0
+        total_ct = 0
+        total_ot = 0
+
+        try:
+            client = await self._get_acp_client_on_loop(
+                data_dir=data_dir,
+                dd_norm=dd_norm,
+                ws_norm=ws_norm,
+                agy_bin=agy_bin,
+                agent_name=agent_name,
+                clean_cwd=clean_cwd,
+                timeout_seconds=min(float(config.api.timeout_seconds), 60.0),
+            )
+
+            # Explicit warmup on a cold module: seed ONLY the clean Layer 1-3 anchor (no extra fork)
+            if not has_matching_anchor and allow_cold_init:
+                anchor_id, seeded_now, seed_ms, seed_pt, seed_ct, seed_ot = await self._ensure_anchor_on_loop(
+                    client=client,
+                    store=store,
+                    skey=skey,
+                    lock_key=lock_key,
+                    workspace_root=workspace_root,
+                    module_id=module_id,
+                    model_name=model_name,
+                    agent_name=agent_name,
+                    assembled=assembled,
+                    prefix_hash=prefix_hash,
+                    config=config,
+                    data_dir=data_dir,
+                    agy_bin=agy_bin,
+                    clean_cwd=clean_cwd,
+                )
+                return AgyTurnResult(
+                    ok=True,
+                    text="READY",
+                    conversation_id=anchor_id,
+                    llm_ms=seed_ms,
+                    prompt_tokens=seed_pt,
+                    cached_tokens=seed_ct,
+                    completion_tokens=seed_ot,
+                    resumed_session=not seeded_now,
+                    session_turn=0,
+                    session_mode="acp_fork",
+                )
+
+            # Existing matching anchor: fork -> send [Layer 4 + "Reply with OK only."] -> close & clean fork
+            probe_messages = build_acp_fork_messages(assembled, "Reply with OK only.")
+            probe_timeout = min(float(config.api.timeout_seconds), 60.0)
+            try:
+                fork_id = await client.fork_session(
+                    anchor_id,
+                    model_name,
+                    timeout_seconds=probe_timeout,
+                )
+                deadline = time.monotonic() + max(5.0, probe_timeout)
+                last_text = ""
+                for idx, msg in enumerate(probe_messages):
+                    if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                        return AgyTurnResult(
+                            ok=False,
+                            text="",
+                            conversation_id=anchor_id,
+                            error_message="Workspace stopped during probe.",
+                            llm_ms=total_llm_ms,
+                            prompt_tokens=total_pt,
+                            cached_tokens=total_ct,
+                            completion_tokens=total_ot,
+                            session_mode="acp_fork",
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.5:
+                        raise AcpTransportError(
+                            f"agy ACP probe timed out on chunk {idx + 1}/{len(probe_messages)}",
+                            is_timeout=True,
+                        )
+                    pr = await client.prompt(fork_id, msg, timeout_seconds=remaining)
+                    total_llm_ms += pr.llm_ms
+                    total_pt += pr.prompt_tokens
+                    total_ct += pr.cached_tokens
+                    total_ot += pr.completion_tokens
+                    last_text = pr.text
+            finally:
+                if fork_id:
+                    try:
+                        await asyncio.shield(client.close_session(fork_id))
+                    except BaseException:
+                        pass
+                    if config.api.agy_cleanup_forks:
+                        self._enqueue_cleanup_on_loop(agy_bin, [fork_id], cwd=clean_cwd)
+
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    conversation_id=anchor_id,
+                    error_message="Workspace stopped during probe.",
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    session_mode="acp_fork",
+                )
+
+            store.touch_anchor(skey, anchor_id, time.time())
+            return AgyTurnResult(
+                ok=True,
+                text=last_text or "OK",
+                conversation_id=anchor_id,
+                llm_ms=total_llm_ms,
+                prompt_tokens=total_pt,
+                cached_tokens=total_ct,
+                completion_tokens=total_ot,
+                resumed_session=True,
+                session_turn=0,
+                session_mode="acp_fork",
+            )
+        except _WorkspaceStoppedError as exc:
+            return AgyTurnResult(
+                ok=False,
+                text="",
+                conversation_id=anchor_id,
+                error_message=str(exc),
+                llm_ms=total_llm_ms,
+                prompt_tokens=total_pt,
+                cached_tokens=total_ct,
+                completion_tokens=total_ot,
+                session_mode="acp_fork",
+            )
+        except AcpUnsupportedError:
+            raise
+        except AcpError as exc:
+            if exc.orphan_session_id and config.api.agy_cleanup_forks:
+                self._enqueue_cleanup_on_loop(agy_bin, [exc.orphan_session_id], cwd=clean_cwd)
+
+            if WorkspaceStateStore.is_stopped_if_tracked(data_dir, workspace_root):
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    conversation_id=anchor_id,
+                    error_message="Workspace stopped during probe.",
+                    llm_ms=total_llm_ms,
+                    prompt_tokens=total_pt,
+                    cached_tokens=total_ct,
+                    completion_tokens=total_ot,
+                    session_mode="acp_fork",
+                )
+
+            err_msg = str(exc) or exc.__class__.__name__
+            if isinstance(exc, AcpRpcError) and exc.code == -32601 and not fork_id:
+                raise AcpUnsupportedError(f"agy ACP fork method unsupported during probe: {err_msg}") from exc
+
+            is_anchor_missing = (
+                bool(anchor_id)
+                and not fork_id
+                and (
+                    _is_session_invalid_error(err_msg)
+                    or (isinstance(exc, AcpRpcError) and "not found" in err_msg.lower())
+                )
+            )
+            if is_anchor_missing:
+                if allow_cold_init and client is not None and client.alive:
+                    try:
+                        new_aid, seeded_now, seed_ms, seed_pt, seed_ct, seed_ot = await self._ensure_anchor_on_loop(
+                            client=client,
+                            store=store,
+                            skey=skey,
+                            lock_key=lock_key,
+                            workspace_root=workspace_root,
+                            module_id=module_id,
+                            model_name=model_name,
+                            agent_name=agent_name,
+                            assembled=assembled,
+                            prefix_hash=prefix_hash,
+                            config=config,
+                            data_dir=data_dir,
+                            agy_bin=agy_bin,
+                            clean_cwd=clean_cwd,
+                            force_recreate=True,
+                            invalid_anchor_id=anchor_id,
+                        )
+                        return AgyTurnResult(
+                            ok=True,
+                            text="READY",
+                            conversation_id=new_aid,
+                            llm_ms=total_llm_ms + seed_ms,
+                            prompt_tokens=total_pt + seed_pt,
+                            cached_tokens=total_ct + seed_ct,
+                            completion_tokens=total_ot + seed_ot,
+                            resumed_session=not seeded_now,
+                            session_turn=0,
+                            session_mode="acp_fork",
+                        )
+                    except (_WorkspaceStoppedError, AcpError) as rebuild_exc:
+                        err_msg = str(rebuild_exc) or rebuild_exc.__class__.__name__
+                else:
+                    store.delete_if_matches(skey, anchor_id)
+
+            if client is not None and (
+                not client.alive or (isinstance(exc, AcpTransportError) and not exc.is_timeout)
+            ):
+                await self._discard_acp_client_on_loop(client_key, client)
+
+            return AgyTurnResult(
+                ok=False,
+                text="",
+                conversation_id=anchor_id,
+                error_message=err_msg,
+                llm_ms=total_llm_ms,
+                prompt_tokens=total_pt,
+                cached_tokens=total_ct,
+                completion_tokens=total_ot,
+                session_mode="acp_fork",
+            )
+
+    async def _probe_stream_json_cache_on_loop(
+        self,
+        *,
+        agy_bin: str,
+        agent_name: str,
+        model_name: str,
+        workspace_root: Path,
+        module_id: str,
+        assembled: AssembledPrompt,
+        config: CodeScopeConfig,
+        data_dir: Path,
+    ) -> AgyTurnResult:
+        """Send a minimal keep-alive probe reusing the live warm stream-json worker when available."""
+        store = AgySessionStore(data_dir=data_dir)
+        skey = store.make_key(workspace_root, module_id, model_name, agent_name, mode="stream_json")
         pool_key = self._make_pool_key(data_dir, skey)
         ws_norm = _norm_ws(workspace_root)
         dd_norm = _norm_ws(data_dir)

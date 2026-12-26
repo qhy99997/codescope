@@ -1190,6 +1190,27 @@
             </div>
             <div class="setting-row agy-only" style="display:none;">
               <div class="setting-label">
+                <strong>会话模式</strong>
+                <span class="muted">ACP 锚点分叉保持基线纯净并支持同模块并发；旧版 CLI 不支持时自动降级 stream-json</span>
+              </div>
+              <div class="setting-control" style="max-width:340px;">
+                <select id="cfg-agy-session-mode">
+                  <option value="acp_fork">ACP 锚点分叉（推荐，零问答残留）</option>
+                  <option value="stream_json">stream-json 长会话（兼容兜底）</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-row agy-only" id="row-agy-cleanup-forks" style="display:none;">
+              <div class="setting-label">
+                <strong>自动清理临时分支</strong>
+                <span class="muted">ACP 模式下在问答或保活结束后异步回收一次性分支与过期锚点记录</span>
+              </div>
+              <div class="setting-control" style="max-width:none;flex:0;">
+                <label class="switch"><input type="checkbox" id="cfg-agy-cleanup-forks" /><span class="slider"></span></label>
+              </div>
+            </div>
+            <div class="setting-row agy-only" style="display:none;">
+              <div class="setting-label">
                 <strong>自定义专家 Agent / agy 路径</strong>
                 <span class="muted">默认 codescope-expert（纯上下文零工具） · 路径留空自动探测</span>
               </div>
@@ -1400,7 +1421,7 @@
                 </div>
               </div>
               <div class="setting-row agy-only" style="display:none;">
-                <div class="setting-label"><strong>agy 单会话最大轮数 / 闲置回收（秒）</strong><span class="muted">达轮数上限自动轮换新会话防历史膨胀，闲置超时关闭常驻子进程</span></div>
+                <div class="setting-label"><strong>agy 最大复用轮次 / 闲置回收（秒）</strong><span class="muted" id="cfg-agy-max-turns-hint">达轮数上限自动轮换新会话防历史膨胀，闲置超时关闭常驻子进程</span></div>
                 <div class="setting-control" style="max-width:240px;">
                   <input type="number" id="cfg-agy-max-turns" min="1" max="100" step="1" />
                   <span class="muted">/</span>
@@ -2301,6 +2322,22 @@
       document.querySelectorAll('.openai-only').forEach(el => { el.style.display = isAgy ? 'none' : ''; });
       document.querySelectorAll('.agy-only').forEach(el => { el.style.display = isAgy ? '' : 'none'; });
       document.getElementById('cfg-model').placeholder = isAgy ? 'gemini-helium-medium' : 'deepseek-chat';
+      const agySessionMode = document.getElementById('cfg-agy-session-mode')?.value || 'acp_fork';
+      const isAcpFork = agySessionMode === 'acp_fork';
+      const maxTurnsInput = document.getElementById('cfg-agy-max-turns');
+      const maxTurnsHint = document.getElementById('cfg-agy-max-turns-hint');
+      if (maxTurnsInput) {
+        maxTurnsInput.style.opacity = isAcpFork ? '0.55' : '1';
+      }
+      if (maxTurnsHint) {
+        maxTurnsHint.textContent = isAcpFork
+          ? '最大复用轮次仅在 stream-json 模式下生效；当前 ACP 锚点分叉无需按轮次重灌，闲置回收仍控制常驻 ACP 进程'
+          : '达轮数上限自动轮换新会话防历史膨胀，闲置超时关闭常驻子进程';
+      }
+      const cleanupRow = document.getElementById('row-agy-cleanup-forks');
+      if (cleanupRow && isAgy) {
+        cleanupRow.style.opacity = isAcpFork ? '1' : '0.6';
+      }
       const agyInfo = state.data?.server?.agy_cli;
       const ab = document.getElementById('cfg-agy-badge');
       const ah = document.getElementById('cfg-agy-path-hint');
@@ -2325,6 +2362,8 @@
       if (cfg.api?.api_key_configured) {
         kb.textContent = cfg.api.api_key_masked; kb.className = 'pill pill-green';
       } else { kb.textContent = '未配置'; kb.className = 'pill pill-orange'; }
+      document.getElementById('cfg-agy-session-mode').value = cfg.api?.agy_session_mode || 'acp_fork';
+      document.getElementById('cfg-agy-cleanup-forks').checked = Boolean(cfg.api?.agy_cleanup_forks ?? true);
       document.getElementById('cfg-agy-agent').value = cfg.api?.agy_agent || 'codescope-expert';
       document.getElementById('cfg-agy-bin').value = cfg.api?.agy_bin || '';
       document.getElementById('cfg-agy-max-turns').value = cfg.api?.agy_max_session_turns ?? 12;
@@ -2392,8 +2431,14 @@
       document.getElementById('model-picker').classList.remove('open');
     });
 
+    document.getElementById('cfg-agy-session-mode').addEventListener('change', () => {
+      syncProviderFields();
+    });
+
     document.getElementById('btn-apply-agy-preset').addEventListener('click', () => {
       document.getElementById('cfg-provider').value = 'agy_cli';
+      document.getElementById('cfg-agy-session-mode').value = 'acp_fork';
+      document.getElementById('cfg-agy-cleanup-forks').checked = true;
       document.getElementById('cfg-model').value = 'gemini-helium-medium';
       document.getElementById('cfg-agy-agent').value = 'codescope-expert';
       document.getElementById('cfg-agy-idle-close').value = 2400;
@@ -2473,6 +2518,8 @@
           model: document.getElementById('cfg-model').value.trim(),
           agy_bin: document.getElementById('cfg-agy-bin').value.trim(),
           agy_agent: document.getElementById('cfg-agy-agent').value.trim() || 'codescope-expert',
+          agy_session_mode: document.getElementById('cfg-agy-session-mode').value,
+          agy_cleanup_forks: document.getElementById('cfg-agy-cleanup-forks').checked,
           agy_max_session_turns: Number(document.getElementById('cfg-agy-max-turns').value) || 12,
           agy_idle_close_seconds: Number(document.getElementById('cfg-agy-idle-close').value) || 2400,
           timeout_seconds: Number(document.getElementById('cfg-timeout').value),

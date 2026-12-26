@@ -847,8 +847,21 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         asyncio.run(get_default_agy_pool().close_workspace_workers(workspace_path, data_dir=self.server.data_dir))
         removed_keepalive = KeepAliveManager(data_dir=self.server.data_dir).remove_workspace(workspace_path)
         removed_agy_sessions = 0
+        removed_anchor_ids: list[str] = []
         if (self.server.data_dir / "agy_sessions.db").is_file():
-            removed_agy_sessions = AgySessionStore(data_dir=self.server.data_dir).delete_workspace(workspace_path)
+            sess_store = AgySessionStore(data_dir=self.server.data_dir)
+            removed_anchor_ids = sess_store.list_workspace_conversation_ids(workspace_path, mode="acp_fork")
+            removed_agy_sessions = sess_store.delete_workspace(workspace_path)
+        if removed_anchor_ids:
+            try:
+                cfg_rm = load_config(data_dir=self.server.data_dir, apply_env=True)
+                agy_bin = resolve_agy_binary(cfg_rm.api.agy_bin)
+                if cfg_rm.api.agy_cleanup_forks and agy_bin:
+                    get_default_agy_pool().enqueue_cleanup(
+                        agy_bin, removed_anchor_ids, data_dir=self.server.data_dir
+                    )
+            except Exception as exc:
+                logger.debug("Failed to enqueue ACP anchor cleanup on workspace remove: %s", exc)
         removed_state = False
         state_path = get_shards_state_path(workspace_path, data_dir=self.server.data_dir)
         if state_path.parent.is_dir():
