@@ -836,3 +836,151 @@ def test_malformed_ipv6_urls_and_concurrent_state_singleflight(
             assert build_calls == 1
     finally:
         mgr.stop()
+
+
+@pytest.mark.asyncio
+async def test_dashboard_keepalive_decoupling_and_get_dashboard_url_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from codescope.config import save_config
+    from codescope.keepalive import KeepAliveManager
+    from codescope.server import create_server
+
+    data_dir = tmp_path / "decoupled_data"
+    save_config(
+        {
+            "dashboard": {"enabled": False, "host": "127.0.0.1", "port": _pick_free_port()},
+            "keepalive": {"enabled": True},
+        },
+        data_dir=data_dir,
+    )
+
+    started_ka: list[KeepAliveManager] = []
+    stopped_ka: list[KeepAliveManager] = []
+    real_start_bg = KeepAliveManager.start_background
+    real_stop_bg = KeepAliveManager.stop
+
+    def _spy_start(self: KeepAliveManager, *, poll_interval_seconds: float = 30.0) -> None:
+        started_ka.append(self)
+        real_start_bg(self, poll_interval_seconds=poll_interval_seconds)
+
+    def _spy_stop(self: KeepAliveManager) -> None:
+        stopped_ka.append(self)
+        real_stop_bg(self)
+
+    monkeypatch.setattr(KeepAliveManager, "start_background", _spy_start)
+    monkeypatch.setattr(KeepAliveManager, "stop", _spy_stop)
+
+    def _text(res: Any) -> str:
+        return "\n".join(getattr(c, "text", str(c)) for c in (res.content or []))
+
+    # 1. dashboard.enabled=False + keepalive.enabled=True -> MCP server still runs its own keepalive, no dashboard started
+    mcp, dash_mgr = create_server(data_dir=data_dir, start_dashboard=True, start_keepalive=True)
+    try:
+        assert dash_mgr.url is None
+        assert len(started_ka) == 1
+        assert started_ka[0]._thread is not None and started_ka[0]._thread.is_alive()
+
+        # 2. get_dashboard_url() without force_start refuses to launch a disabled dashboard
+        out_disabled = _text(await mcp.call_tool("get_dashboard_url", {"open_in_browser": False}))
+        assert "已禁用自动拉起" in out_disabled
+        assert "force_start=True" in out_disabled
+        assert dash_mgr.url is None
+
+        # 3. get_dashboard_url(force_start=True) explicitly starts dashboard WITHOUT spawning a second keepalive loop
+        out_forced = _text(
+            await mcp.call_tool("get_dashboard_url", {"open_in_browser": False, "force_start": True})
+        )
+        assert "已启动本地面板" in out_forced
+        assert "/?token=" in out_forced
+        assert dash_mgr.url is not None
+        assert dash_mgr._keepalive is None
+        assert len(started_ka) == 1
+    finally:
+        dash_mgr.stop()
+
+    # Stopping dash_mgr cleanly stops the server-owned keepalive thread as well
+    assert started_ka[0] in stopped_ka
+    assert started_ka[0]._thread is None
+
+    # 4. When dashboard auto-start is disabled (`--no-dashboard`), get_dashboard_url STILL reuses an already-running external dashboard
+    data_dir2 = tmp_path / "reuse_data"
+    ext_port = _pick_free_port()
+    save_config(
+        {"dashboard": {"enabled": False, "host": "127.0.0.1", "port": ext_port}},
+        data_dir=data_dir2,
+    )
+    ext_mgr = DashboardServerManager(data_dir=data_dir2)
+    ext_url, _ = ext_mgr.ensure_running(host="127.0.0.1", port=ext_port, start_keepalive=False)
+    assert ext_mgr._keepalive is None
+    mcp2, dash_mgr2 = create_server(data_dir=data_dir2, start_dashboard=False, start_keepalive=False)
+    try:
+        assert dash_mgr2.probe_existing() == ext_url
+        out_reused = _text(await mcp2.call_tool("get_dashboard_url", {"open_in_browser": False}))
+        assert "复用已有本地面板" in out_reused
+        assert ext_url in out_reused
+        assert "/?token=" in out_reused
+        assert dash_mgr2._server is None
+    finally:
+        dash_mgr2.stop()
+        ext_mgr.stop()
+
+    # After external dashboard stops, probe_existing returns None and clears stale cached URL
+    assert dash_mgr2.probe_existing() is None
+    assert dash_mgr2.url is None
+
+
+def test_signal_handler_registration_cleanup_and_restoration() -> None:
+    import signal
+
+    import codescope.server as server_mod
+
+    orig_term = signal.getsignal(signal.SIGTERM)
+    orig_break = signal.getsignal(signal.SIGBREAK) if hasattr(signal, "SIGBREAK") else None
+
+    # 1. server._graceful_termination_signals installs handler raising SystemExit(0) and restores previous handler
+    with server_mod._graceful_termination_signals():
+        cur_term = signal.getsignal(signal.SIGTERM)
+        assert cur_term is not orig_term
+        assert callable(cur_term)
+        with pytest.raises(SystemExit) as exc_info:
+            cur_term(signal.SIGTERM, None)
+        assert exc_info.value.code == 0
+        if hasattr(signal, "SIGBREAK"):
+            assert signal.getsignal(signal.SIGBREAK) is not orig_break
+
+    assert signal.getsignal(signal.SIGTERM) is orig_term
+    if hasattr(signal, "SIGBREAK"):
+        assert signal.getsignal(signal.SIGBREAK) is orig_break
+
+    # 2. web_dashboard._graceful_dashboard_signals sets stop_event and restores previous handler
+    stop_ev = threading.Event()
+    with web_dashboard._graceful_dashboard_signals(stop_ev):
+        cur_term2 = signal.getsignal(signal.SIGTERM)
+        assert cur_term2 is not orig_term
+        assert callable(cur_term2)
+        cur_term2(signal.SIGTERM, None)
+        assert stop_ev.is_set() is True
+
+    assert signal.getsignal(signal.SIGTERM) is orig_term
+    if hasattr(signal, "SIGBREAK"):
+        assert signal.getsignal(signal.SIGBREAK) is orig_break
+
+    # 3. Non-main thread safely no-ops without ValueError
+    worker_errors: list[Exception] = []
+
+    def _bg() -> None:
+        try:
+            with server_mod._graceful_termination_signals():
+                pass
+            with web_dashboard._graceful_dashboard_signals(threading.Event()):
+                pass
+        except Exception as exc:
+            worker_errors.append(exc)
+
+    th = threading.Thread(target=_bg)
+    th.start()
+    th.join(timeout=5.0)
+    assert worker_errors == []
+
+

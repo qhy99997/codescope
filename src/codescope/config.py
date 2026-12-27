@@ -6,13 +6,13 @@ import copy
 import json
 import os
 import re
-import tempfile
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from codescope import get_data_dir, get_plugin_root
+from codescope.fs_atomic import atomic_write_text, read_text_with_retry, repo_file_lock
 
 _WORKSPACE_OVERRIDE_SECTIONS: frozenset[str] = frozenset({"sharding", "expert", "scanner", "context"})
 _ALLOWED_API_SCHEMES: frozenset[str] = frozenset({"http", "https"})
@@ -478,29 +478,23 @@ def _load_example_config() -> dict[str, Any]:
     return copy.deepcopy(DEFAULT_CONFIG_DICT)
 
 
+def _get_config_lock_path(cfg_path: Path) -> Path:
+    return cfg_path.parent / ".config.lock"
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".cfg_", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    atomic_write_text(path, serialized, lock_path=_get_config_lock_path(path))
 
 
 def ensure_config_file(data_dir: str | Path | None = None) -> Path:
     """Ensure ${DATA_DIR}/config.json exists, initializing from config.example.json."""
     cfg_path = get_config_path(data_dir)
     if not cfg_path.exists():
-        cfg = normalize_config_dict(_load_example_config())
-        _atomic_write_json(cfg_path, cfg.to_dict())
+        with repo_file_lock(_get_config_lock_path(cfg_path)):
+            if not cfg_path.exists():
+                cfg = normalize_config_dict(_load_example_config())
+                _atomic_write_json(cfg_path, cfg.to_dict())
     return cfg_path
 
 
@@ -514,7 +508,9 @@ def load_config(
     raw: dict[str, Any] = _load_example_config()
 
     try:
-        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        loaded = json.loads(
+            read_text_with_retry(cfg_path, lock_path=_get_config_lock_path(cfg_path))
+        )
         if isinstance(loaded, dict):
             raw = _deep_merge(raw, loaded)
     except Exception:
@@ -605,99 +601,101 @@ def save_config(
     data_dir: str | Path | None = None,
 ) -> CodeScopeConfig:
     """Safely persist config updates, preserving existing api_key when blank or masked."""
-    cfg_path = ensure_config_file(data_dir)
-    existing = load_config(data_dir=data_dir, apply_env=False)
-    existing_dict = existing.to_dict()
+    cfg_path = get_config_path(data_dir)
+    with repo_file_lock(_get_config_lock_path(cfg_path)):
+        ensure_config_file(data_dir)
+        existing = load_config(data_dir=data_dir, apply_env=False)
+        existing_dict = existing.to_dict()
 
-    sanitized_updates = copy.deepcopy(updates) if isinstance(updates, dict) else {}
-    api_updates = sanitized_updates.get("api")
-    if isinstance(api_updates, dict):
-        next_provider = str(api_updates.get("provider", existing.api.provider)).strip().lower()
-        if next_provider not in _VALID_API_PROVIDERS:
-            raise ValueError(f"Unsupported API provider: {next_provider!r}. Expected 'openai' or 'agy_cli'.")
-        api_updates["provider"] = next_provider
-        if "agy_bin" in api_updates:
-            api_updates["agy_bin"] = validate_agy_bin_path(api_updates.get("agy_bin"))
-        if "agy_agent" in api_updates:
-            submitted_agent = str(api_updates.get("agy_agent") or "").strip() or _DEFAULT_AGY_AGENT
-            api_updates["agy_agent"] = validate_agy_identifier(
-                submitted_agent, field_name="agy_agent", allow_empty=False
-            )
-        if "agy_session_mode" in api_updates:
-            submitted_mode = (
-                str(api_updates.get("agy_session_mode") or "").strip().lower() or _DEFAULT_AGY_SESSION_MODE
-            )
-            if submitted_mode not in _VALID_AGY_SESSION_MODES:
-                raise ValueError(
-                    f"Unsupported agy_session_mode: {submitted_mode!r}. Expected 'acp_fork' or 'stream_json'."
+        sanitized_updates = copy.deepcopy(updates) if isinstance(updates, dict) else {}
+        api_updates = sanitized_updates.get("api")
+        if isinstance(api_updates, dict):
+            next_provider = str(api_updates.get("provider", existing.api.provider)).strip().lower()
+            if next_provider not in _VALID_API_PROVIDERS:
+                raise ValueError(f"Unsupported API provider: {next_provider!r}. Expected 'openai' or 'agy_cli'.")
+            api_updates["provider"] = next_provider
+            if "agy_bin" in api_updates:
+                api_updates["agy_bin"] = validate_agy_bin_path(api_updates.get("agy_bin"))
+            if "agy_agent" in api_updates:
+                submitted_agent = str(api_updates.get("agy_agent") or "").strip() or _DEFAULT_AGY_AGENT
+                api_updates["agy_agent"] = validate_agy_identifier(
+                    submitted_agent, field_name="agy_agent", allow_empty=False
                 )
-            api_updates["agy_session_mode"] = submitted_mode
-        if "agy_cleanup_forks" in api_updates:
-            api_updates["agy_cleanup_forks"] = _coerce_bool(api_updates.get("agy_cleanup_forks"), True)
-        if (
-            next_provider == "agy_cli"
-            and existing.api.provider != "agy_cli"
-            and "model" not in api_updates
-            and existing.api.model in {"", _DEFAULT_OPENAI_MODEL}
-        ):
-            api_updates["model"] = _DEFAULT_AGY_MODEL
-        if next_provider == "agy_cli" and "model" in api_updates:
-            submitted_model = str(api_updates.get("model") or "").strip() or _DEFAULT_AGY_MODEL
-            api_updates["model"] = validate_agy_identifier(
-                submitted_model, field_name="model", allow_empty=False
-            )
-        if "base_url" in api_updates:
-            submitted_url = str(api_updates.get("base_url") or "").strip()
-            if submitted_url or next_provider == "openai":
-                api_updates["base_url"] = validate_http_url(submitted_url)
-            else:
-                api_updates["base_url"] = existing.api.base_url
-        clear_key = bool(api_updates.pop("clear_api_key", False))
-        api_updates.pop("api_key_masked", None)
-        api_updates.pop("api_key_configured", None)
-        existing_key = existing.api.api_key
-        existing_masked = mask_api_key(existing_key)
-        submitted_key = str(api_updates.get("api_key") or "").strip() if "api_key" in api_updates else ""
-        is_masked_placeholder = (
-            (bool(existing_masked) and submitted_key == existing_masked)
-            or ("..." in submitted_key)
-            or ("***" in submitted_key)
-        )
-        new_key_supplied = (not clear_key) and bool(submitted_key) and not is_masked_placeholder
-
-        next_base_url = str(api_updates.get("base_url", existing.api.base_url))
-        prev_origin = url_origin(existing.api.base_url)
-        next_origin = url_origin(next_base_url)
-        if (
-            next_provider == "openai"
-            and next_origin is not None
-            and prev_origin is not None
-            and next_origin != prev_origin
-            and not new_key_supplied
-        ):
+            if "agy_session_mode" in api_updates:
+                submitted_mode = (
+                    str(api_updates.get("agy_session_mode") or "").strip().lower() or _DEFAULT_AGY_SESSION_MODE
+                )
+                if submitted_mode not in _VALID_AGY_SESSION_MODES:
+                    raise ValueError(
+                        f"Unsupported agy_session_mode: {submitted_mode!r}. Expected 'acp_fork' or 'stream_json'."
+                    )
+                api_updates["agy_session_mode"] = submitted_mode
+            if "agy_cleanup_forks" in api_updates:
+                api_updates["agy_cleanup_forks"] = _coerce_bool(api_updates.get("agy_cleanup_forks"), True)
             if (
-                os.environ.get("CODESCOPE_API_KEY", "").strip()
-                and not os.environ.get("CODESCOPE_BASE_URL", "").strip()
+                next_provider == "agy_cli"
+                and existing.api.provider != "agy_cli"
+                and "model" not in api_updates
+                and existing.api.model in {"", _DEFAULT_OPENAI_MODEL}
             ):
-                raise ValueError(
-                    "Base URL host changed while CODESCOPE_API_KEY is set without CODESCOPE_BASE_URL; "
-                    "refusing to save because clearing the disk key cannot stop CODESCOPE_API_KEY from "
-                    "being sent to the new host. Provide a new API key or update CODESCOPE_BASE_URL / CODESCOPE_API_KEY."
+                api_updates["model"] = _DEFAULT_AGY_MODEL
+            if next_provider == "agy_cli" and "model" in api_updates:
+                submitted_model = str(api_updates.get("model") or "").strip() or _DEFAULT_AGY_MODEL
+                api_updates["model"] = validate_agy_identifier(
+                    submitted_model, field_name="model", allow_empty=False
                 )
-            if existing_key and not clear_key:
-                raise ValueError(
-                    "Base URL host changed; please provide a new API key or set clear_api_key=True."
-                )
+            if "base_url" in api_updates:
+                submitted_url = str(api_updates.get("base_url") or "").strip()
+                if submitted_url or next_provider == "openai":
+                    api_updates["base_url"] = validate_http_url(submitted_url)
+                else:
+                    api_updates["base_url"] = existing.api.base_url
+            clear_key = bool(api_updates.pop("clear_api_key", False))
+            api_updates.pop("api_key_masked", None)
+            api_updates.pop("api_key_configured", None)
+            existing_key = existing.api.api_key
+            existing_masked = mask_api_key(existing_key)
+            submitted_key = str(api_updates.get("api_key") or "").strip() if "api_key" in api_updates else ""
+            is_masked_placeholder = (
+                (bool(existing_masked) and submitted_key == existing_masked)
+                or ("..." in submitted_key)
+                or ("***" in submitted_key)
+            )
+            new_key_supplied = (not clear_key) and bool(submitted_key) and not is_masked_placeholder
 
-        if clear_key:
-            api_updates["api_key"] = ""
-        elif "api_key" in api_updates:
-            if not submitted_key or is_masked_placeholder:
-                api_updates["api_key"] = existing_key
-            else:
-                api_updates["api_key"] = submitted_key
+            next_base_url = str(api_updates.get("base_url", existing.api.base_url))
+            prev_origin = url_origin(existing.api.base_url)
+            next_origin = url_origin(next_base_url)
+            if (
+                next_provider == "openai"
+                and next_origin is not None
+                and prev_origin is not None
+                and next_origin != prev_origin
+                and not new_key_supplied
+            ):
+                if (
+                    os.environ.get("CODESCOPE_API_KEY", "").strip()
+                    and not os.environ.get("CODESCOPE_BASE_URL", "").strip()
+                ):
+                    raise ValueError(
+                        "Base URL host changed while CODESCOPE_API_KEY is set without CODESCOPE_BASE_URL; "
+                        "refusing to save because clearing the disk key cannot stop CODESCOPE_API_KEY from "
+                        "being sent to the new host. Provide a new API key or update CODESCOPE_BASE_URL / CODESCOPE_API_KEY."
+                    )
+                if existing_key and not clear_key:
+                    raise ValueError(
+                        "Base URL host changed; please provide a new API key or set clear_api_key=True."
+                    )
 
-    merged = _deep_merge(existing_dict, sanitized_updates)
-    normalized = normalize_config_dict(merged)
-    _atomic_write_json(cfg_path, normalized.to_dict())
-    return normalized
+            if clear_key:
+                api_updates["api_key"] = ""
+            elif "api_key" in api_updates:
+                if not submitted_key or is_masked_placeholder:
+                    api_updates["api_key"] = existing_key
+                else:
+                    api_updates["api_key"] = submitted_key
+
+        merged = _deep_merge(existing_dict, sanitized_updates)
+        normalized = normalize_config_dict(merged)
+        _atomic_write_json(cfg_path, normalized.to_dict())
+        return normalized

@@ -705,6 +705,7 @@ class KeepAliveManager:
         now: float,
         cfg: CodeScopeConfig,
         error_message: str = "",
+        skipped_reason: str = "",
     ) -> dict[str, Any]:
         """Update provider TTL state machine & expert pause flags after a probe finishes."""
         with self._session(immediate=True) as conn:
@@ -713,10 +714,48 @@ class KeepAliveManager:
             if exp is None:
                 return {"updated": False}
             provider = self._ensure_provider_locked(exp.provider_key, cfg)
-            provider.last_probe_at = now
-            provider.total_probes += 1
             exp.probe_in_flight_until = 0.0
             modified_experts: dict[str, TrackedExpertState] = {exp.expert_key: exp}
+
+            reason_clean = (skipped_reason or "").strip()
+            if not ok and reason_clean:
+                if reason_clean == "workspace_stopped":
+                    self._upsert_expert_conn(conn, exp)
+                    self._load_state_from_conn_locked(conn)
+                    return {
+                        "updated": True,
+                        "ok": False,
+                        "skipped": True,
+                        "skipped_reason": reason_clean,
+                        "mode": provider.mode,
+                    }
+
+                exp.paused_after_miss = True
+                skip_notes = {
+                    "no_matching_anchor": "基线或锚点已变更，已暂停旧锚点保活（等待下次真实提问）",
+                    "no_matching_session": "基线或会话已变更，已暂停旧会话保活（等待下次真实提问）",
+                    "session_rotation_pending": "会话已达轮次上限待轮换，已暂停保活（等待下次真实提问）",
+                    "shards_missing": "分片基线已移除，已暂停该专家保活",
+                    "workspace_missing": "工作区目录不存在，已暂停该专家保活",
+                }
+                provider.last_probe_result = skip_notes.get(
+                    reason_clean,
+                    f"已跳过保活探测 ({reason_clean})，暂停等待下次真实提问",
+                )
+                self._upsert_provider_conn(conn, provider)
+                self._upsert_expert_conn(conn, exp)
+                self._load_state_from_conn_locked(conn)
+                return {
+                    "updated": True,
+                    "ok": False,
+                    "skipped": True,
+                    "skipped_reason": reason_clean,
+                    "mode": provider.mode,
+                    "result": provider.last_probe_result,
+                }
+
+            provider.last_probe_at = now
+            provider.total_probes += 1
 
             if not ok:
                 exp.last_activity_at = now
@@ -860,17 +899,30 @@ class KeepAliveManager:
     ) -> ExpertAnswer:
         ws_dir = Path(workspace_path).expanduser().resolve()
         if not ws_dir.is_dir():
-            return ExpertAnswer(module_id=module_id, ok=False, text="", error_message=f"Workspace missing: {ws_dir}")
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message=f"Workspace missing: {ws_dir}",
+                probe_skipped_reason="workspace_missing",
+            )
         if WorkspaceStateStore.is_stopped_if_tracked(self.data_dir, ws_dir):
             return ExpertAnswer(
                 module_id=module_id,
                 ok=False,
                 text="",
                 error_message="Workspace stopped; probe aborted.",
+                probe_skipped_reason="workspace_stopped",
             )
         plan = load_shard_plan(ws_dir, data_dir=self.data_dir)
         if plan is None:
-            return ExpertAnswer(module_id=module_id, ok=False, text="", error_message="Workspace shards missing")
+            return ExpertAnswer(
+                module_id=module_id,
+                ok=False,
+                text="",
+                error_message="Workspace shards missing",
+                probe_skipped_reason="shards_missing",
+            )
         ws_cfg = load_config(data_dir=self.data_dir, workspace_path=ws_dir, apply_env=True)
         existing_snap = load_baseline_snapshot(ws_dir, data_dir=self.data_dir)
         scan = scan_workspace(
@@ -893,6 +945,7 @@ class KeepAliveManager:
                 ok=False,
                 text="",
                 error_message="Workspace stopped; probe aborted.",
+                probe_skipped_reason="workspace_stopped",
             )
         dirty = None if snapshot is not None else get_git_dirty_files(ws_dir)
         return await probe_module_cache_async(
@@ -949,6 +1002,7 @@ class KeepAliveManager:
                     now=self._now(),
                     cfg=active_cfg,
                     error_message=ans.error_message,
+                    skipped_reason=ans.probe_skipped_reason,
                 )
                 outcome_applied = True
             return {

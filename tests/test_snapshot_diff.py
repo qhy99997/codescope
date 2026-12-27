@@ -728,3 +728,251 @@ def test_h14_func_header_regex_linear_on_4000_space_line() -> None:
     assert elapsed < 0.05, f"Regex / bounds scan took too long: {elapsed:.4f}s"
     assert _FUNC_HEADER_RE.match("    public static async Task<int> RunAsync(string arg)") is not None
 
+
+def test_local_auto_rebase_preserves_unrebased_module_prefix_and_git_diff_base(tmp_path: Path) -> None:
+    from codescope.snapshot import BaselineSnapshot
+
+    repo = tmp_path / "local_rebase_git_repo"
+    data_dir = tmp_path / "data"
+    _make_sample_repo(repo)
+    _init_git_repo(repo)
+
+    cfg = CodeScopeConfig(
+        sharding=ShardingConfig(target_tokens=300, max_tokens=600, shared_base_max_tokens=500, separate_tests=True),
+        context=ContextConfig(
+            update_mode="diff_overlay",
+            diff_context_mode="unified",
+            diff_unified_lines=3,
+            auto_rebase_enabled=True,
+            auto_rebase_max_tokens=90,
+            auto_rebase_max_ratio=0.15,
+        ),
+    )
+    plan0, scan0, _ = ensure_shard_plan(repo, cfg.sharding, data_dir=data_dir)
+    snap0 = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap0 is not None and len(snap0.baseline_git_commit) == 40
+
+    mod_a = next(s.module_id for s in plan0.shards if any("mod_a" in g for g in s.globs))
+    mod_b = next(s.module_id for s in plan0.shards if any("mod_b" in g for g in s.globs))
+    assert mod_a != mod_b
+
+    p_b0 = assemble_module_prompt(plan0, scan0, mod_b, "Q_b0", context_cfg=cfg.context, snapshot=snap0)
+
+    # Large dirty edit + add + delete in mod_a (exceeds threshold), plus tiny edit in mod_b (below threshold)
+    (repo / "mod_a" / "alpha.py").write_text(
+        "\n".join(f"def rewritten_alpha_{i}(): return {i}" for i in range(45)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "mod_a" / "added_feature.py").write_text("def added_in_a():\n    return 'A_NEW'\n", encoding="utf-8")
+    (repo / "mod_a" / "legacy.py").unlink()
+    beta_path = repo / "mod_b" / "beta.py"
+    beta_orig = beta_path.read_text(encoding="utf-8")
+    beta_path.write_text(beta_orig.replace("BETA_1", "BETA_2", 1), encoding="utf-8")
+
+    scan1 = scan_workspace(repo)
+    plan1, snap1, rebased, reason = prepare_workspace_context(
+        repo,
+        plan0,
+        scan1,
+        cfg,
+        data_dir=data_dir,
+        module_ids=[mod_a],
+        allow_auto_rebase=True,
+    )
+    assert rebased is True
+    assert "local rebase" in reason
+    assert snap1 is not None
+    assert snap1.baseline_mtime_ns == plan1.baseline_mtime_ns
+    assert snap1.baseline_git_commit == snap0.baseline_git_commit
+    # mod_a was rebased on a dirty worktree -> recorded as "" so git diff won't re-emit absorbed edits
+    assert snap1.module_git_commits.get(mod_a) == ""
+    assert mod_b not in snap1.module_git_commits
+    assert "mod_a/added_feature.py" in snap1.files
+    assert "mod_a/legacy.py" not in snap1.files
+
+    # 1. Rebased mod_a now has 0 diff tokens
+    overlay_a1 = compute_module_diff_overlay(plan1, scan1, snap1, mod_a, cfg.context)
+    assert overlay_a1.layer4_tokens == 0
+
+    # 2. Unrebased mod_b keeps Layer 1-3 (prefix_1_2_3) 100% byte-for-byte identical!
+    p_b1 = assemble_module_prompt(plan1, scan1, mod_b, "Q_b1", context_cfg=cfg.context, snapshot=snap1)
+    assert p_b1.prefix_1_2_3 == p_b0.prefix_1_2_3
+    assert p_b1.diff_engine == "git"
+    assert "mod_b/beta.py" in p_b1.modified_files
+    assert "+    return 'BETA_2'" in p_b1.layer4_hot
+
+    # 3. Subsequent tiny edit to mod_a diffs ONLY against its new snapshot content (via difflib), NOT old git HEAD
+    (repo / "mod_a" / "added_feature.py").write_text("def added_in_a():\n    return 'A_V2'\n", encoding="utf-8")
+    scan2 = scan_workspace(repo)
+    overlay_a2 = compute_module_diff_overlay(plan1, scan2, snap1, mod_a, cfg.context)
+    assert overlay_a2.diff_engine == "difflib"
+    assert overlay_a2.modified_files == ["mod_a/added_feature.py"]
+    assert "rewritten_alpha_0" not in overlay_a2.layer4_text
+    assert "+    return 'A_V2'" in overlay_a2.layer4_text
+
+    # 4. Backward compatibility: legacy snapshot dict without `module_git_commits` loads cleanly
+    legacy_dict = snap1.to_dict()
+    legacy_dict.pop("module_git_commits", None)
+    loaded_legacy = BaselineSnapshot.from_dict(legacy_dict)
+    assert loaded_legacy.module_git_commits == {}
+
+
+def test_local_auto_rebase_batch_multi_module_and_shared_base_escalation(tmp_path: Path) -> None:
+    repo = tmp_path / "batch_and_shared_repo"
+    data_dir = tmp_path / "data"
+    (repo / "mod_a").mkdir(parents=True)
+    (repo / "mod_b").mkdir(parents=True)
+    (repo / "mod_c").mkdir(parents=True)
+    (repo / "shared").mkdir(parents=True)
+
+    (repo / "shared" / "types.py").write_text("SHARED_VER = 1\n", encoding="utf-8")
+    (repo / "mod_a" / "a.py").write_text("def a(): return 1\n" * 40, encoding="utf-8")
+    (repo / "mod_b" / "b.py").write_text("def b(): return 2\n" * 40, encoding="utf-8")
+    (repo / "mod_c" / "c.py").write_text("def c(): return 3\n" * 40, encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        sharding=ShardingConfig(target_tokens=300, max_tokens=500, shared_base_max_tokens=500, separate_tests=True),
+        context=ContextConfig(
+            update_mode="diff_overlay",
+            diff_context_mode="unified",
+            diff_unified_lines=3,
+            auto_rebase_enabled=True,
+            auto_rebase_max_tokens=90,
+            auto_rebase_max_ratio=0.15,
+        ),
+    )
+    plan0, scan0, _ = ensure_shard_plan(repo, cfg.sharding, data_dir=data_dir)
+    snap0 = load_baseline_snapshot(repo, data_dir=data_dir)
+    assert snap0 is not None
+    assert "shared/types.py" in snap0.shared_base_files
+
+    mod_a = next(s.module_id for s in plan0.shards if any("mod_a" in g for g in s.globs))
+    mod_b = next(s.module_id for s in plan0.shards if any("mod_b" in g for g in s.globs))
+    mod_c = next(s.module_id for s in plan0.shards if any("mod_c" in g for g in s.globs))
+    p_c0 = assemble_module_prompt(plan0, scan0, mod_c, "Q_c0", context_cfg=cfg.context, snapshot=snap0)
+
+    # 1. Both mod_a and mod_b breach threshold -> single prepare_workspace_context rebases BOTH locally, preserving mod_c
+    (repo / "mod_a" / "a.py").write_text("\n".join(f"def a_{i}(): return {i}" for i in range(45)) + "\n", encoding="utf-8")
+    (repo / "mod_b" / "b.py").write_text("\n".join(f"def b_{i}(): return {i}" for i in range(45)) + "\n", encoding="utf-8")
+    scan1 = scan_workspace(repo)
+
+    plan1, snap1, rebased1, reason1 = prepare_workspace_context(
+        repo,
+        plan0,
+        scan1,
+        cfg,
+        data_dir=data_dir,
+        module_ids=[mod_a, mod_b],
+        allow_auto_rebase=True,
+    )
+    assert rebased1 is True
+    assert "local rebase" in reason1
+    assert snap1 is not None
+    assert compute_module_diff_overlay(plan1, scan1, snap1, mod_a, cfg.context).layer4_tokens == 0
+    assert compute_module_diff_overlay(plan1, scan1, snap1, mod_b, cfg.context).layer4_tokens == 0
+    p_c1 = assemble_module_prompt(plan1, scan1, mod_c, "Q_c1", context_cfg=cfg.context, snapshot=snap1)
+    assert p_c1.prefix_1_2_3 == p_c0.prefix_1_2_3
+
+    # 2. Large modification to shared_base file itself -> MUST escalate to full rebase!
+    (repo / "shared" / "types.py").write_text(
+        "\n".join(f"SHARED_CONST_{i} = 'value_{i}'" for i in range(50)) + "\n",
+        encoding="utf-8",
+    )
+    scan2 = scan_workspace(repo)
+    plan2, snap2, rebased2, reason2 = prepare_workspace_context(
+        repo,
+        plan1,
+        scan2,
+        cfg,
+        data_dir=data_dir,
+        module_ids=[mod_a],
+        allow_auto_rebase=True,
+    )
+    assert rebased2 is True
+    assert "full rebase" in reason2
+    assert snap2 is not None
+    assert "SHARED_CONST_49" in snap2.files["shared/types.py"].content
+    assert compute_module_diff_overlay(plan2, scan2, snap2, mod_a, cfg.context).layer4_tokens == 0
+    assert compute_module_diff_overlay(plan2, scan2, snap2, mod_c, cfg.context).layer4_tokens == 0
+
+
+def test_concurrent_prepare_workspace_context_double_checked_locking(tmp_path: Path, monkeypatch) -> None:
+    import threading
+
+    from codescope import snapshot as snapshot_mod
+    from codescope.sharder import load_shard_plan
+
+    repo = tmp_path / "concurrent_rebase_repo"
+    data_dir = tmp_path / "data"
+    (repo / "svc").mkdir(parents=True)
+    target = repo / "svc" / "worker.py"
+    target.write_text("def work(): return 1\n" * 20, encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        sharding=ShardingConfig(target_tokens=3000, max_tokens=6000),
+        context=ContextConfig(
+            update_mode="diff_overlay",
+            auto_rebase_enabled=True,
+            auto_rebase_max_tokens=80,
+            auto_rebase_max_ratio=0.10,
+        ),
+    )
+    plan0, _, _ = ensure_shard_plan(repo, cfg.sharding, data_dir=data_dir)
+    mod_id = plan0.shards[0].module_id
+
+    target.write_text("\n".join(f"def work_{i}(): return {i + 500}" for i in range(60)) + "\n", encoding="utf-8")
+    scan1 = scan_workspace(repo)
+
+    rebase_calls = 0
+    count_lock = threading.Lock()
+    real_local_rebase = snapshot_mod._rebase_modules_preserving_others
+
+    def _spy_local_rebase(*args, **kwargs):
+        nonlocal rebase_calls
+        with count_lock:
+            rebase_calls += 1
+        return real_local_rebase(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_mod, "_rebase_modules_preserving_others", _spy_local_rebase)
+
+    barrier = threading.Barrier(6)
+    results: list[tuple[int, int, bool]] = []
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait()
+            p, s, did_rebase, _ = prepare_workspace_context(
+                repo,
+                plan0,
+                scan1,
+                cfg,
+                data_dir=data_dir,
+                module_ids=[mod_id],
+                allow_auto_rebase=True,
+            )
+            assert s is not None
+            with count_lock:
+                results.append((p.baseline_mtime_ns, s.baseline_mtime_ns, did_rebase))
+        except Exception as exc:
+            with count_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert errors == []
+    assert len(results) == 6
+    assert rebase_calls == 1
+    assert sum(1 for _, _, did in results if did) == 1
+    # All threads converge on the exact same baseline_mtime_ns matching persisted disk state
+    disk_plan = load_shard_plan(repo, data_dir=data_dir)
+    disk_snap = load_baseline_snapshot(repo, data_dir=data_dir, bypass_cache=True)
+    assert disk_plan is not None and disk_snap is not None
+    assert disk_plan.baseline_mtime_ns == disk_snap.baseline_mtime_ns
+    assert all(p_ns == disk_plan.baseline_mtime_ns and s_ns == disk_snap.baseline_mtime_ns for p_ns, s_ns, _ in results)
+
+

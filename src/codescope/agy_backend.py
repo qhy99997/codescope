@@ -557,6 +557,7 @@ class AgyTurnResult:
     resumed_session: bool = False
     session_turn: int = 1
     session_mode: str = "stream_json"
+    probe_skipped_reason: str = ""
 
 
 _SESSION_DB_INIT_LOCK = threading.Lock()
@@ -1157,6 +1158,7 @@ class AgyWorkerPool:
         self,
         *,
         reaper_interval_seconds: float = 30.0,
+        active_stop_check_interval_seconds: float = 2.0,
         fork_cleanup_delay_seconds: float = 2.0,
         fork_cleanup_batch_size: int = 8,
     ) -> None:
@@ -1164,7 +1166,9 @@ class AgyWorkerPool:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._reaper_interval = max(1.0, float(reaper_interval_seconds))
+        self._active_stop_check_interval = max(0.05, float(active_stop_check_interval_seconds))
         self._idle_close_seconds: float = 2400.0
+        self._reaper_wakeup: asyncio.Event | None = None
         # Lock-guarded registries of ALL spawned workers & ACP clients
         self._active_workers: set[_AgyStreamWorker] = set()
         self._active_acp_clients: set[_AgyAcpClient] = set()
@@ -1184,9 +1188,20 @@ class AgyWorkerPool:
         )
         self._reaper_task: asyncio.Task[None] | None = None
 
+    def _notify_reaper_wakeup(self) -> None:
+        with self._guard:
+            lp = self._loop
+            ev = self._reaper_wakeup
+        if lp is not None and ev is not None and not lp.is_closed():
+            try:
+                lp.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
     def _register_worker(self, worker: _AgyStreamWorker) -> None:
         with self._guard:
             self._active_workers.add(worker)
+        self._notify_reaper_wakeup()
 
     def _unregister_worker(self, worker: _AgyStreamWorker) -> None:
         with self._guard:
@@ -1195,6 +1210,7 @@ class AgyWorkerPool:
     def _register_acp_client(self, client: _AgyAcpClient) -> None:
         with self._guard:
             self._active_acp_clients.add(client)
+        self._notify_reaper_wakeup()
 
     def _unregister_acp_client(self, client: _AgyAcpClient) -> None:
         with self._guard:
@@ -1210,8 +1226,10 @@ class AgyWorkerPool:
             def _runner() -> None:
                 lp = asyncio.new_event_loop()
                 asyncio.set_event_loop(lp)
+                wakeup = asyncio.Event()
+                self._reaper_wakeup = wakeup
                 created.append(lp)
-                self._reaper_task = lp.create_task(self._reaper_loop())
+                self._reaper_task = lp.create_task(self._reaper_loop(wakeup))
                 ready.set()
                 try:
                     lp.run_forever()
@@ -1235,15 +1253,97 @@ class AgyWorkerPool:
             self._thread = th
             return self._loop
 
-    async def _reaper_loop(self) -> None:
-        while True:
-            await asyncio.sleep(self._reaper_interval)
+    @staticmethod
+    def _runtime_db_fingerprint(data_dir: Path) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+        def _stat_pair(path: Path) -> tuple[int, int] | None:
             try:
-                await self._reap_idle_on_loop(self._idle_close_seconds)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.debug("agy_cli idle reaper error: %s", exc)
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        return (
+            _stat_pair(data_dir / "workspace_runtime.db"),
+            _stat_pair(data_dir / "workspace_runtime.db-wal"),
+        )
+
+    def _has_active_subprocesses_on_loop(self) -> bool:
+        if any(e.worker is not None for e in self._entries.values()):
+            return True
+        if self._acp_clients:
+            return True
+        with self._guard:
+            return bool(self._active_workers) or bool(self._active_acp_clients)
+
+    def _collect_active_data_dirs_on_loop(self) -> dict[str, Path]:
+        dirs: dict[str, Path] = {}
+        for entry in self._entries.values():
+            w = entry.worker
+            if w is not None and w.data_dir is not None:
+                dirs[w.data_dir_key] = w.data_dir
+        for client in self._acp_clients.values():
+            if client.data_dir is not None:
+                dirs[client.data_dir_key] = client.data_dir
+        with self._guard:
+            for w in self._active_workers:
+                if w.data_dir is not None:
+                    dirs[w.data_dir_key] = w.data_dir
+            for c in self._active_acp_clients:
+                if c.data_dir is not None:
+                    dirs[c.data_dir_key] = c.data_dir
+        return dirs
+
+    async def _reaper_loop(self, wakeup: asyncio.Event | None = None) -> None:
+        if wakeup is None:
+            wakeup = asyncio.Event()
+            with self._guard:
+                self._reaper_wakeup = wakeup
+        last_full_reap = time.monotonic()
+        last_fingerprints: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None]] = {}
+
+        while True:
+            if not self._has_active_subprocesses_on_loop():
+                last_fingerprints.clear()
+                wakeup.clear()
+                if self._has_active_subprocesses_on_loop():
+                    continue
+                try:
+                    await asyncio.wait_for(wakeup.wait(), timeout=self._reaper_interval)
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    await self._reap_idle_on_loop(self._idle_close_seconds)
+                    last_full_reap = time.monotonic()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("agy_cli idle reaper error: %s", exc)
+                continue
+
+            sleep_sec = min(self._reaper_interval, self._active_stop_check_interval)
+            await asyncio.sleep(sleep_sec)
+
+            now = time.monotonic()
+            active_dirs = self._collect_active_data_dirs_on_loop()
+            current_fingerprints = {
+                dd_key: self._runtime_db_fingerprint(dd_path)
+                for dd_key, dd_path in active_dirs.items()
+            }
+            db_changed = any(
+                last_fingerprints.get(dd_key) != fp
+                for dd_key, fp in current_fingerprints.items()
+            )
+            last_fingerprints = current_fingerprints
+
+            if db_changed or (now - last_full_reap) >= self._reaper_interval:
+                try:
+                    await self._reap_idle_on_loop(self._idle_close_seconds)
+                    last_full_reap = now
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("agy_cli idle reaper error: %s", exc)
 
     async def _submit(self, coro: Any) -> Any:
         pool_loop = self._ensure_loop()
@@ -2494,6 +2594,7 @@ class AgyWorkerPool:
                 text="",
                 error_message="Workspace stopped; probe aborted.",
                 session_mode="acp_fork",
+                probe_skipped_reason="workspace_stopped",
             )
 
         saved = store.get(skey)
@@ -2506,6 +2607,7 @@ class AgyWorkerPool:
                 text="",
                 error_message="No matching warm agy anchor for keep-alive probe (baseline changed or not yet queried).",
                 session_mode="acp_fork",
+                probe_skipped_reason="no_matching_anchor",
             )
 
         client: _AgyAcpClient | None = None
@@ -2581,6 +2683,7 @@ class AgyWorkerPool:
                             cached_tokens=total_ct,
                             completion_tokens=total_ot,
                             session_mode="acp_fork",
+                            probe_skipped_reason="workspace_stopped",
                         )
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.5:
@@ -2614,6 +2717,7 @@ class AgyWorkerPool:
                     cached_tokens=total_ct,
                     completion_tokens=total_ot,
                     session_mode="acp_fork",
+                    probe_skipped_reason="workspace_stopped",
                 )
 
             store.touch_anchor(skey, anchor_id, time.time())
@@ -2640,6 +2744,7 @@ class AgyWorkerPool:
                 cached_tokens=total_ct,
                 completion_tokens=total_ot,
                 session_mode="acp_fork",
+                probe_skipped_reason="workspace_stopped",
             )
         except AcpUnsupportedError:
             raise
@@ -2658,6 +2763,7 @@ class AgyWorkerPool:
                     cached_tokens=total_ct,
                     completion_tokens=total_ot,
                     session_mode="acp_fork",
+                    probe_skipped_reason="workspace_stopped",
                 )
 
             err_msg = str(exc) or exc.__class__.__name__
@@ -2755,13 +2861,19 @@ class AgyWorkerPool:
                 if warm_worker is not None:
                     await warm_worker.close(force=True)
                     entry.worker = None
-                return AgyTurnResult(ok=False, text="", error_message="Workspace stopped; probe aborted.")
+                return AgyTurnResult(
+                    ok=False,
+                    text="",
+                    error_message="Workspace stopped; probe aborted.",
+                    probe_skipped_reason="workspace_stopped",
+                )
             saved = store.get(skey)
             if saved is None or not saved.conversation_id or saved.prefix_hash != prefix_hash:
                 return AgyTurnResult(
                     ok=False,
                     text="",
                     error_message="No matching warm agy conversation for keep-alive probe (baseline changed or not yet queried).",
+                    probe_skipped_reason="no_matching_session",
                 )
             if saved.turn_count >= max_turns:
                 if warm_worker is not None:
@@ -2771,6 +2883,7 @@ class AgyWorkerPool:
                     ok=False,
                     text="",
                     error_message="Session reached max_session_turns; pending rotation.",
+                    probe_skipped_reason="session_rotation_pending",
                 )
 
             reused_live = (
@@ -2818,6 +2931,7 @@ class AgyWorkerPool:
                         prompt_tokens=res.prompt_tokens,
                         cached_tokens=res.cached_tokens,
                         completion_tokens=res.completion_tokens,
+                        probe_skipped_reason="workspace_stopped",
                     )
                 if res.ok:
                     new_seq = saved.mutation_seq + 1

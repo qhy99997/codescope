@@ -26,6 +26,7 @@ from codescope.sharder import (
     ShardPlan,
     ShardSpec,
     compute_repo_hash,
+    load_shard_plan,
     resolve_shard_files,
     save_shard_plan,
     select_shared_base,
@@ -84,6 +85,7 @@ class BaselineSnapshot:
     shared_base_files: list[str] = field(default_factory=list)
     module_cold_order: dict[str, list[str]] = field(default_factory=dict)
     files: dict[str, SnapshotFileEntry] = field(default_factory=dict)
+    module_git_commits: dict[str, str] = field(default_factory=dict)
     version: int = 1
     _known_files_cache: dict[str, tuple[int, int, int]] | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -107,6 +109,7 @@ class BaselineSnapshot:
             "shared_base_files": list(self.shared_base_files),
             "module_cold_order": {k: list(v) for k, v in self.module_cold_order.items()},
             "files": {k: asdict(v) for k, v in self.files.items()},
+            "module_git_commits": dict(self.module_git_commits),
         }
 
     @classmethod
@@ -125,6 +128,12 @@ class BaselineSnapshot:
                 )
         raw_order = data.get("module_cold_order") or {}
         order = {str(k): [str(p) for p in v] for k, v in raw_order.items() if isinstance(v, list)}
+        raw_mod_commits = data.get("module_git_commits") or {}
+        mod_commits = (
+            {str(k): str(v) for k, v in raw_mod_commits.items()}
+            if isinstance(raw_mod_commits, dict)
+            else {}
+        )
         return cls(
             version=int(data.get("version", 1)),
             workspace_path=str(data.get("workspace_path", "")),
@@ -136,6 +145,7 @@ class BaselineSnapshot:
             shared_base_files=[str(p) for p in (data.get("shared_base_files") or [])],
             module_cold_order=order,
             files=files,
+            module_git_commits=mod_commits,
         )
 
 
@@ -262,7 +272,12 @@ def save_baseline_snapshot(snapshot: BaselineSnapshot, data_dir: str | Path | No
     return path
 
 
-def load_baseline_snapshot(workspace_path: str | Path, data_dir: str | Path | None = None) -> BaselineSnapshot | None:
+def load_baseline_snapshot(
+    workspace_path: str | Path,
+    data_dir: str | Path | None = None,
+    *,
+    bypass_cache: bool = False,
+) -> BaselineSnapshot | None:
     path = get_snapshot_path(workspace_path, data_dir=data_dir)
     if not path.is_file():
         return None
@@ -272,10 +287,11 @@ def load_baseline_snapshot(workspace_path: str | Path, data_dir: str | Path | No
         return None
 
     key = str(path)
-    with _SNAPSHOT_CACHE_LOCK:
-        cached = _SNAPSHOT_CACHE.get(key)
-        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            return cached[2]
+    if not bypass_cache:
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _SNAPSHOT_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return cached[2]
 
     lock_path = path.parent / ".state.lock"
     try:
@@ -585,7 +601,13 @@ def compute_module_diff_overlay(
     }
 
     deleted_files = sorted(rel for rel in base_mod_paths if rel not in by_rel and not is_secret_file(rel))
-    added_files = sorted(rel for rel in curr_mod_paths if rel not in snapshot.files and rel in by_rel and not is_secret_file(rel))
+    added_files = sorted(
+        rel
+        for rel in curr_mod_paths
+        if (rel not in base_mod_paths or rel not in snapshot.files)
+        and rel in by_rel
+        and not is_secret_file(rel)
+    )
 
     # Detect truly modified files via fast (mtime_ns, size) check + sha256 verification
     modified_pairs: list[tuple[str, str, str]] = []  # (rel, old_content, new_content)
@@ -624,15 +646,29 @@ def compute_module_diff_overlay(
     }
     git_candidate_rels = [rel for rel in modified_rels if rel not in secret_bearing_rels]
 
+    shared_set = set(snapshot.shared_base_files)
+    mod_commit = (
+        snapshot.module_git_commits[module_id]
+        if module_id in snapshot.module_git_commits
+        else snapshot.baseline_git_commit
+    )
+    rels_by_commit: dict[str, list[str]] = {}
+    for rel in git_candidate_rels:
+        base_commit = snapshot.baseline_git_commit if rel in shared_set else mod_commit
+        if base_commit:
+            rels_by_commit.setdefault(base_commit, []).append(rel)
+
     git_sections: dict[str, str] = {}
     fallback_files: list[str] = []
-    if git_candidate_rels and snapshot.baseline_git_commit:
-        git_sections, fallback_files = _git_diff_for_files(
+    for base_commit, group_rels in rels_by_commit.items():
+        secs, fbs = _git_diff_for_files(
             scan.workspace_root,
-            snapshot.baseline_git_commit,
-            git_candidate_rels,
+            base_commit,
+            group_rels,
             context_cfg,
         )
+        git_sections.update(secs)
+        fallback_files.extend(fbs)
 
     used_git = False
     used_difflib = False
@@ -707,7 +743,7 @@ def compute_module_diff_overlay(
     elif used_difflib:
         engine = "difflib"
     else:
-        engine = "git" if snapshot.baseline_git_commit else "difflib"
+        engine = "git" if (mod_commit or snapshot.baseline_git_commit) else "difflib"
 
     return DiffOverlayResult(
         layer4_text=layer4_text,
@@ -799,6 +835,170 @@ def _rebuild_plan_preserving_summaries(
     return new_plan, new_snapshot
 
 
+def _rebase_modules_preserving_others(
+    old_plan: ShardPlan,
+    old_snapshot: BaselineSnapshot,
+    scan: ScanResult,
+    rebase_module_ids: set[str],
+    data_dir: str | Path | None,
+) -> tuple[ShardPlan, BaselineSnapshot]:
+    """Rebase only targeted modules' cold baselines while keeping Layer 1-3 byte-identical for other modules."""
+    max_file_mtime = max((f.mtime_ns for f in scan.files), default=0)
+    new_baseline_mtime_ns = max(time.time_ns(), max_file_mtime, old_plan.baseline_mtime_ns + 1)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    cloned_shards = [
+        ShardSpec(
+            module_id=s.module_id,
+            name=s.name,
+            dirs=list(s.dirs),
+            globs=list(s.globs),
+            is_test=s.is_test,
+            is_catchall=s.is_catchall,
+            summary=s.summary,
+            baseline_file_count=s.baseline_file_count,
+            baseline_tokens=s.baseline_tokens,
+        )
+        for s in old_plan.shards
+    ]
+    new_plan = ShardPlan(
+        version=old_plan.version,
+        workspace_path=old_plan.workspace_path,
+        repo_hash=old_plan.repo_hash,
+        baseline_mtime_ns=new_baseline_mtime_ns,
+        created_at=now_iso,
+        target_tokens=old_plan.target_tokens,
+        max_tokens=old_plan.max_tokens,
+        shared_base_max_tokens=old_plan.shared_base_max_tokens,
+        separate_tests=old_plan.separate_tests,
+        shared_base_files=list(old_plan.shared_base_files),
+        shared_base_tokens=old_plan.shared_base_tokens,
+        shards=cloned_shards,
+    )
+
+    shared_set = set(old_snapshot.shared_base_files)
+    shard_file_map = resolve_shard_files(new_plan, scan)
+    new_module_cold_order = {k: list(v) for k, v in old_snapshot.module_cold_order.items()}
+    new_files = dict(old_snapshot.files)
+    new_module_git_commits = dict(old_snapshot.module_git_commits)
+    clean_commit = _detect_clean_git_commit(scan.workspace_root)
+
+    removed_candidates: set[str] = set()
+    for shard in new_plan.shards:
+        mod_id = shard.module_id
+        if mod_id not in rebase_module_ids:
+            continue
+        removed_candidates.update(new_module_cold_order.get(mod_id, []))
+        mod_all_files = shard_file_map.get(mod_id, [])
+        mod_exclusive = [f for f in mod_all_files if f.rel_path not in shared_set]
+        mod_exclusive.sort(key=lambda f: (f.mtime_ns, f.rel_path))
+
+        new_order: list[str] = []
+        for sf in mod_exclusive:
+            try:
+                content = read_sanitized_file(sf.abs_path)
+            except OSError:
+                continue
+            new_files[sf.rel_path] = SnapshotFileEntry(
+                rel_path=sf.rel_path,
+                mtime_ns=sf.mtime_ns,
+                size=sf.size,
+                sha256=_sha256_text(content),
+                tokens=sf.tokens,
+                content=content,
+            )
+            new_order.append(sf.rel_path)
+
+        new_module_cold_order[mod_id] = new_order
+        new_module_git_commits[mod_id] = clean_commit
+        shard.baseline_file_count = len(mod_all_files)
+        shard.baseline_tokens = sum(f.tokens for f in mod_all_files)
+
+    referenced_paths: set[str] = set(shared_set)
+    for paths in new_module_cold_order.values():
+        referenced_paths.update(paths)
+    for rel in removed_candidates:
+        if rel not in referenced_paths:
+            new_files.pop(rel, None)
+
+    new_snapshot = BaselineSnapshot(
+        version=old_snapshot.version,
+        workspace_path=old_snapshot.workspace_path,
+        repo_hash=old_snapshot.repo_hash,
+        baseline_mtime_ns=new_baseline_mtime_ns,
+        created_at=now_iso,
+        baseline_git_commit=old_snapshot.baseline_git_commit,
+        repo_tree_text=old_snapshot.repo_tree_text,
+        shared_base_files=list(old_snapshot.shared_base_files),
+        module_cold_order=new_module_cold_order,
+        files=new_files,
+        module_git_commits=new_module_git_commits,
+    )
+
+    # Persist in strict safe order: snapshot FIRST, then shards.json
+    save_baseline_snapshot(new_snapshot, data_dir=data_dir)
+    save_shard_plan(new_plan, data_dir=data_dir)
+    return new_plan, new_snapshot
+
+
+def _collect_rebase_decisions(
+    plan: ShardPlan,
+    scan: ScanResult,
+    snapshot: BaselineSnapshot,
+    target_ids: list[str],
+    context_cfg: ContextConfig,
+) -> tuple[list[str], list[str], bool]:
+    """Evaluate all target modules for auto-rebase and detect whether shared-base changes require full rebase."""
+    valid_ids = {s.module_id for s in plan.shards}
+    shared_set = set(snapshot.shared_base_files)
+    shared_tok = estimate_tokens(snapshot.repo_tree_text) + sum(
+        snapshot.files[rel].tokens for rel in snapshot.shared_base_files if rel in snapshot.files
+    )
+
+    rebase_ids: list[str] = []
+    seen: set[str] = set()
+    reasons: list[str] = []
+    escalate_full = False
+
+    for mod_id in target_ids:
+        if mod_id not in valid_ids or mod_id in seen:
+            continue
+        seen.add(mod_id)
+        cold_tok = sum(
+            snapshot.files[rel].tokens
+            for rel in snapshot.module_cold_order.get(mod_id, [])
+            if rel in snapshot.files
+        )
+        overlay = compute_module_diff_overlay(plan, scan, snapshot, mod_id, context_cfg)
+        needed, reason = evaluate_rebase_needed(cold_tok, shared_tok, overlay.layer4_tokens, context_cfg)
+        if not needed:
+            continue
+
+        rebase_ids.append(mod_id)
+        reasons.append(f"module={mod_id} ({reason})")
+
+        if shared_set and overlay.file_token_breakdown:
+            shared_delta_tokens = sum(
+                int(item.get("tokens", 0))
+                for item in overlay.file_token_breakdown
+                if item.get("path") in shared_set
+            )
+            if shared_delta_tokens > 0:
+                total_breakdown_tokens = sum(int(item.get("tokens", 0)) for item in overlay.file_token_breakdown)
+                has_module_exclusive_delta = any(
+                    item.get("path") not in shared_set for item in overlay.file_token_breakdown
+                )
+                header_overhead = max(0, overlay.layer4_tokens - total_breakdown_tokens)
+                residual_shared_tokens = shared_delta_tokens + header_overhead
+                residual_needed, _ = evaluate_rebase_needed(
+                    cold_tok, shared_tok, residual_shared_tokens, context_cfg
+                )
+                if residual_needed or not has_module_exclusive_delta:
+                    escalate_full = True
+
+    return rebase_ids, reasons, escalate_full
+
+
 def ensure_baseline_snapshot(
     workspace_path: str | Path,
     plan: ShardPlan,
@@ -827,7 +1027,7 @@ def prepare_workspace_context(
     module_ids: list[str] | None = None,
     allow_auto_rebase: bool = True,
 ) -> tuple[ShardPlan, BaselineSnapshot | None, bool, str]:
-    """Ensure snapshot exists for diff_overlay mode and run auto-rebase once if threshold exceeded."""
+    """Ensure snapshot exists for diff_overlay mode and run local/full auto-rebase under repo lock if exceeded."""
     if cfg.context.update_mode != "diff_overlay":
         return plan, None, False, ""
 
@@ -836,25 +1036,41 @@ def prepare_workspace_context(
         return plan, snapshot, False, ""
 
     target_ids = module_ids if module_ids is not None else [s.module_id for s in plan.shards]
-    valid_ids = {s.module_id for s in plan.shards}
-    shared_tok = estimate_tokens(snapshot.repo_tree_text) + sum(
-        snapshot.files[rel].tokens for rel in snapshot.shared_base_files if rel in snapshot.files
-    )
+    rebase_ids, _, _ = _collect_rebase_decisions(plan, scan, snapshot, target_ids, cfg.context)
+    if not rebase_ids:
+        return plan, snapshot, False, ""
 
-    for mod_id in target_ids:
-        if mod_id not in valid_ids:
-            continue
-        cold_tok = sum(
-            snapshot.files[rel].tokens
-            for rel in snapshot.module_cold_order.get(mod_id, [])
-            if rel in snapshot.files
+    lock_path = get_snapshot_path(workspace_path, data_dir=data_dir).parent / ".state.lock"
+    with repo_file_lock(lock_path):
+        latest_plan = load_shard_plan(workspace_path, data_dir=data_dir) or plan
+        latest_snap = load_baseline_snapshot(workspace_path, data_dir=data_dir, bypass_cache=True)
+        if latest_snap is None or latest_snap.baseline_mtime_ns != latest_plan.baseline_mtime_ns:
+            latest_snap = ensure_baseline_snapshot(
+                workspace_path, latest_plan, scan, data_dir=data_dir, force_rebuild=True
+            )
+
+        locked_target_ids = module_ids if module_ids is not None else [s.module_id for s in latest_plan.shards]
+        locked_rebase_ids, locked_reasons, locked_escalate_full = _collect_rebase_decisions(
+            latest_plan, scan, latest_snap, locked_target_ids, cfg.context
         )
-        overlay = compute_module_diff_overlay(plan, scan, snapshot, mod_id, cfg.context)
-        needed, reason = evaluate_rebase_needed(cold_tok, shared_tok, overlay.layer4_tokens, cfg.context)
-        if needed:
-            full_reason = f"module={mod_id} ({reason})"
-            logger.info("Auto-rebasing CodeScope baseline for %s: %s", workspace_path, full_reason)
-            new_plan, new_snap = _rebuild_plan_preserving_summaries(plan, scan, cfg, data_dir)
+        if not locked_rebase_ids:
+            return latest_plan, latest_snap, False, ""
+
+        reason_summary = "; ".join(locked_reasons)
+        if locked_escalate_full:
+            full_reason = f"full rebase: {reason_summary}"
+            logger.info("Auto-rebasing full CodeScope baseline for %s: %s", workspace_path, full_reason)
+            new_plan, new_snap = _rebuild_plan_preserving_summaries(latest_plan, scan, cfg, data_dir)
             return new_plan, new_snap, True, full_reason
 
-    return plan, snapshot, False, ""
+        local_reason = f"local rebase: {reason_summary}"
+        logger.info(
+            "Auto-rebasing local CodeScope modules %s for %s: %s",
+            locked_rebase_ids,
+            workspace_path,
+            local_reason,
+        )
+        new_plan, new_snap = _rebase_modules_preserving_others(
+            latest_plan, latest_snap, scan, set(locked_rebase_ids), data_dir
+        )
+        return new_plan, new_snap, True, local_reason

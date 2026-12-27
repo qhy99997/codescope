@@ -868,13 +868,15 @@ async def test_acp_keepalive_and_warmup_semantics(
     pool = AgyWorkerPool(fork_cleanup_delay_seconds=0.1)
 
     try:
-        # 1. Scheduled keepalive (allow_cold_init=False) on cold module MUST NOT create an anchor or spawn ACP
+        # 1. Scheduled keepalive (allow_cold_init=False) on cold module MUST NOT create an anchor, spawn ACP, or log error telemetry
         cold_probe = await probe_module_cache_async(
             plan=plan, scan=scan, module_id=mod_a, config=cfg,
             telemetry=telemetry, snapshot=snap, data_dir=data_dir,
             agy_pool=pool, allow_cold_init=False,
         )
         assert cold_probe.ok is False
+        assert cold_probe.probe_skipped_reason == "no_matching_anchor"
+        assert telemetry.list_requests(kind="keepalive") == []
         assert _read_jsonl(fx["acp_log"]) == []
         assert pool.count_workspace_workers(repo, data_dir=data_dir) == 0
 

@@ -724,3 +724,103 @@ def test_keepalive_malformed_legacy_json_structure_does_not_crash_init(tmp_path:
         # Subsequent real activity works normally on the initialized SQLite DB
         mgr.record_real_activity(ws, "core", cfg, hit_rate=0.9)
         assert len(mgr.get_snapshot(cfg=cfg)["experts"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_keepalive_expected_probe_skip_pauses_immediately_without_error_pollution(tmp_path: Path) -> None:
+    clock = _FakeClock()
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    data_dir = tmp_path / "data"
+    WorkspaceStateStore(data_dir=data_dir).set_status(ws, STATUS_RUNNING)
+
+    cfg = _make_cfg(
+        initial_minutes=20,
+        step_up_minutes=10,
+        max_refreshes_per_expert=3,
+        expert_idle_sleep_minutes=240,
+        global_idle_sleep_minutes=240,
+    )
+
+    scripted_answers: list[ExpertAnswer] = [
+        ExpertAnswer(
+            module_id="mod_a",
+            ok=False,
+            text="",
+            error_message="No matching warm agy anchor",
+            probe_skipped_reason="no_matching_anchor",
+        ),
+        ExpertAnswer(module_id="mod_a", ok=True, text="OK", cache_hit_rate=0.97),
+        ExpertAnswer(
+            module_id="mod_a",
+            ok=False,
+            text="",
+            error_message="Workspace stopped during probe.",
+            probe_skipped_reason="workspace_stopped",
+        ),
+        ExpertAnswer(
+            module_id="mod_a",
+            ok=False,
+            text="",
+            error_message="HTTP 503 upstream failure",
+            probe_skipped_reason="",
+        ),
+    ]
+    probe_calls: list[str] = []
+
+    async def scripted_probe(_ws: str, mod: str, _cfg: CodeScopeConfig, _tel: TelemetryStore) -> ExpertAnswer:
+        probe_calls.append(mod)
+        return scripted_answers.pop(0)
+
+    mgr = KeepAliveManager(data_dir=data_dir, now_fn=clock, probe_fn=scripted_probe)
+    ekey = make_expert_key(ws, "mod_a")
+    pkey = make_provider_key(cfg.api.base_url, cfg.api.model)
+
+    # 1. Expected skip (`no_matching_anchor`) immediately pauses expert without counting probe/refresh or error
+    mgr.record_real_activity(ws, "mod_a", cfg)
+    clock.advance_min(20)
+    r_skip = await mgr.run_tick_async(cfg=cfg)
+    assert r_skip["probed"] is True
+    assert r_skip["ok"] is False
+    assert r_skip["skipped"] is True
+    assert r_skip["skipped_reason"] == "no_matching_anchor"
+    assert mgr.experts[ekey].paused_after_miss is True
+    assert mgr.experts[ekey].refreshes_since_real_ask == 0
+    assert mgr.experts[ekey].probe_in_flight_until == 0.0
+    assert mgr.providers[pkey].total_probes == 0
+    assert "失败" not in mgr.providers[pkey].last_probe_result
+
+    # Subsequent ticks do NOT repeat futile probes
+    clock.advance_min(20)
+    assert (await mgr.run_tick_async(cfg=cfg))["probed"] is False
+    assert len(probe_calls) == 1
+
+    # 2. New real activity resumes keep-alive and hits normally
+    mgr.record_real_activity(ws, "mod_a", cfg)
+    assert mgr.experts[ekey].paused_after_miss is False
+    clock.advance_min(20)
+    r_hit = await mgr.run_tick_async(cfg=cfg)
+    assert r_hit["probed"] is True and r_hit["ok"] is True and r_hit["hit"] is True
+    assert mgr.providers[pkey].total_probes == 1
+    assert mgr.providers[pkey].total_hits == 1
+    last_good_result = mgr.providers[pkey].last_probe_result
+
+    # 3. `workspace_stopped` skip clears lease without mutating last_probe_result, total_probes, or paused_after_miss
+    clock.advance_min(30)
+    r_stopped = await mgr.run_tick_async(cfg=cfg)
+    assert r_stopped["probed"] is True
+    assert r_stopped["skipped"] is True
+    assert r_stopped["skipped_reason"] == "workspace_stopped"
+    assert mgr.providers[pkey].total_probes == 1
+    assert mgr.providers[pkey].last_probe_result == last_good_result
+    assert mgr.experts[ekey].paused_after_miss is False
+    assert mgr.experts[ekey].refreshes_since_real_ask == 1
+
+    # 4. Real failure (empty probe_skipped_reason) preserves legacy error accounting
+    r_err = await mgr.run_tick_async(cfg=cfg)
+    assert r_err["probed"] is True and r_err["ok"] is False
+    assert "skipped" not in r_err
+    assert mgr.providers[pkey].total_probes == 2
+    assert mgr.experts[ekey].refreshes_since_real_ask == 2
+    assert "探测请求失败" in mgr.providers[pkey].last_probe_result
+

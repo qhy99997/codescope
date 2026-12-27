@@ -20,14 +20,17 @@ from codescope.config import (
     ContextConfig,
     KeepAliveConfig,
     ShardingConfig,
+    ensure_config_file,
+    load_config,
     save_config,
 )
 from codescope.keepalive import KeepAliveManager
 from codescope.lifecycle import start_workspace_lifecycle, stop_workspace_lifecycle
 from codescope.llm_client import ExpertAnswer, ask_module_async
 from codescope.scanner import scan_workspace
-from codescope.sharder import build_shard_plan, save_shard_plan
-from codescope.snapshot import build_baseline_snapshot, save_baseline_snapshot
+from codescope.server import create_server
+from codescope.sharder import build_shard_plan, load_shard_plan, save_shard_plan
+from codescope.snapshot import build_baseline_snapshot, get_snapshot_path, save_baseline_snapshot
 from codescope.telemetry import TelemetryStore
 from codescope.web_dashboard import DashboardServerManager
 from codescope.workspace_state import (
@@ -58,7 +61,12 @@ def _start_mock_openai() -> tuple[ThreadingHTTPServer, str, list[dict[str, Any]]
             seen_bodies.append(body)
             messages = body.get("messages") or []
             user_msg = next((str(m.get("content") or "") for m in messages if m.get("role") == "user"), "")
-            reply = "OK" if "Reply with OK only." in user_msg else "MOCK_ANSWER\n\n## 跨模块线索\n- 无"
+            if "Reply with OK only." in user_msg:
+                reply = "OK"
+            elif "模块ID:" in user_msg:
+                reply = "LLM 补生成的中文模块摘要。"
+            else:
+                reply = "MOCK_ANSWER\n\n## 跨模块线索\n- 无"
             payload = {
                 "id": "chatcmpl-lifecycle",
                 "model": body.get("model", "mock-model"),
@@ -544,5 +552,152 @@ def test_dashboard_workspace_start_stop_warmup_remove_and_safety_guards(tmp_path
             assert st_end["shards_by_workspace"][str(test_only_repo.resolve())]["runtime_status"] == STATUS_STOPPED
     finally:
         mgr.stop()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
+
+def test_config_atomic_concurrent_read_write_preserves_updates(tmp_path: Path) -> None:
+    data_dir = tmp_path / "cfg_data"
+    errors: list[Exception] = []
+    barrier = threading.Barrier(8)
+
+    # 4 writers updating disjoint config sections + 4 concurrent readers / initializers
+    section_updates = [
+        {"sharding": {"target_tokens": 123456}},
+        {"pricing": {"input_per_1m": 4.25}},
+        {"keepalive": {"initial_minutes": 42}},
+        {"context": {"diff_unified_lines": 9}},
+    ]
+
+    def _writer(patch: dict[str, Any]) -> None:
+        try:
+            barrier.wait()
+            for _ in range(10):
+                save_config(patch, data_dir=data_dir)
+        except Exception as exc:
+            errors.append(exc)
+
+    def _reader() -> None:
+        try:
+            barrier.wait()
+            for _ in range(15):
+                ensure_config_file(data_dir)
+                cfg = load_config(data_dir=data_dir, apply_env=False)
+                assert cfg.sharding.target_tokens >= 1000
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(u,)) for u in section_updates]
+    threads += [threading.Thread(target=_reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert errors == []
+    assert (data_dir / ".config.lock").exists()
+    final_cfg = load_config(data_dir=data_dir, apply_env=False)
+    assert final_cfg.sharding.target_tokens == 123456
+    assert final_cfg.pricing.input_per_1m == 4.25
+    assert final_cfg.keepalive.initial_minutes == 42
+    assert final_cfg.context.diff_unified_lines == 9
+
+
+@pytest.mark.asyncio
+async def test_stop_workspace_existing_uninitialized_dir_is_ignored_without_db_write(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    plain_dir = tmp_path / "plain_uninitialized_folder"
+    plain_dir.mkdir()
+
+    res = await stop_workspace_lifecycle(plain_dir, data_dir=data_dir)
+    assert res.ignored_untracked is True
+    assert res.stopped_workspaces == []
+    assert WorkspaceStateStore(data_dir=data_dir).get(plain_dir) is None
+
+
+@pytest.mark.asyncio
+async def test_init_workspace_missing_dir_and_existing_repo_summary_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODESCOPE_API_KEY", raising=False)
+    monkeypatch.delenv("CODESCOPE_PROVIDER", raising=False)
+    monkeypatch.delenv("CODESCOPE_BASE_URL", raising=False)
+    monkeypatch.delenv("CODESCOPE_MODEL", raising=False)
+
+    data_dir = tmp_path / "data"
+    repo = tmp_path / "demo_repo"
+    (repo / "core").mkdir(parents=True)
+    (repo / "core" / "service.py").write_text("def handle():\n    return 'ok'\n", encoding="utf-8")
+
+    def _text(res: Any) -> str:
+        return "\n".join(getattr(c, "text", str(c)) for c in (res.content or []))
+
+    mcp, dash_mgr = create_server(data_dir=data_dir, start_dashboard=False)
+    mock_srv, mock_url, _ = _start_mock_openai()
+    try:
+        # 1. Missing directory returns clear error without creating state directory
+        missing_dir = tmp_path / "no_such_repo_dir"
+        out_missing = _text(await mcp.call_tool("init_workspace", {"workspace_path": str(missing_dir)}))
+        assert "目标目录不存在" in out_missing
+        assert not (data_dir / "state").exists()
+
+        # 2. First init with generate_summaries=True while backend is unconfigured surfaces explicit skip notice
+        save_config({"api": {"provider": "openai", "api_key": ""}}, data_dir=data_dir)
+        out_unconf = _text(
+            await mcp.call_tool(
+                "init_workspace",
+                {"workspace_path": str(repo), "generate_summaries": True, "wait_for_summaries": True},
+            )
+        )
+        assert "已重新构建分片基线" in out_unconf
+        assert "后端模型尚未配置" in out_unconf
+
+        plan_before = load_shard_plan(repo, data_dir=data_dir)
+        assert plan_before is not None
+        snap_path = get_snapshot_path(repo, data_dir=data_dir)
+        snap_bytes_before = snap_path.read_bytes()
+
+        # 3. Configure backend and call init_workspace(refresh=False, generate_summaries=True, wait_for_summaries=True)
+        #    Must generate summaries on existing shards WITHOUT rebuilding baseline or snapshot!
+        save_config(
+            {
+                "api": {
+                    "provider": "openai",
+                    "base_url": mock_url,
+                    "api_key": "sk-summary-test",
+                    "model": "mock-model",
+                }
+            },
+            data_dir=data_dir,
+        )
+        out_sum = _text(
+            await mcp.call_tool(
+                "init_workspace",
+                {
+                    "workspace_path": str(repo),
+                    "refresh": False,
+                    "generate_summaries": True,
+                    "wait_for_summaries": True,
+                },
+            )
+        )
+        assert "已加载现有分片基线" in out_sum
+        assert "已更新 1 个模块摘要" in out_sum
+        assert "LLM 补生成的中文模块摘要。" in out_sum
+
+        plan_after = load_shard_plan(repo, data_dir=data_dir)
+        assert plan_after is not None
+        assert plan_after.baseline_mtime_ns == plan_before.baseline_mtime_ns
+        assert snap_path.read_bytes() == snap_bytes_before
+        assert plan_after.shards[0].summary == "LLM 补生成的中文模块摘要。"
+
+        # 4. stop_workspace MCP tool on existing uninitialized folder reports untracked without writing DB
+        uninit_dir = tmp_path / "existing_but_uninit"
+        uninit_dir.mkdir()
+        out_stop = _text(await mcp.call_tool("stop_workspace", {"workspace_path": str(uninit_dir)}))
+        assert "尚未初始化且无 CodeScope 运行记录" in out_stop
+        assert WorkspaceStateStore(data_dir=data_dir).get(uninit_dir) is None
+    finally:
+        dash_mgr.stop()
         mock_srv.shutdown()
         mock_srv.server_close()

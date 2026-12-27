@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import signal
 import sys
+import threading
 import webbrowser
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -273,6 +277,7 @@ def _format_module_directory(
     rebuilt: bool,
     summaries_updated: int = 0,
     summaries_async_count: int = 0,
+    summaries_skipped_unconfigured: bool = False,
     preview: bool = False,
     dir_breakdown: str = "",
     domain: str | None = None,
@@ -317,6 +322,8 @@ def _format_module_directory(
         lines.append(
             f"- LLM 自动摘要：已转为后台异步生成（共 {summaries_async_count} 个模块，完成后自动写回基线，不阻塞本次初始化）"
         )
+    elif summaries_skipped_unconfigured:
+        lines.append("- LLM 自动摘要：已跳过（后端模型尚未配置，保留本地启发式摘要）")
     if dashboard_url:
         lines.append(f"- 独立网页管理面板：{dashboard_url}")
 
@@ -406,12 +413,18 @@ def _format_module_directory(
     return "\n".join(lines)
 
 
-def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool = True) -> tuple[_MCPServer, DashboardServerManager]:
+def create_server(
+    data_dir: str | Path | None = None,
+    *,
+    start_dashboard: bool = True,
+    start_keepalive: bool = True,
+) -> tuple[_MCPServer, DashboardServerManager]:
     resolved_data_dir = get_data_dir(data_dir)
     resolved_data_dir.mkdir(parents=True, exist_ok=True)
     telemetry = TelemetryStore(data_dir=resolved_data_dir)
     keepalive_mgr = KeepAliveManager(data_dir=resolved_data_dir)
     dashboard_mgr = DashboardServerManager(data_dir=resolved_data_dir)
+    dashboard_mgr.register_stop_callback(keepalive_mgr.stop)
     ws_state = WorkspaceStateStore(data_dir=resolved_data_dir)
     summary_tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -457,11 +470,17 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         task.add_done_callback(_cleanup)
         return sum(1 for s in plan.shards if s.baseline_file_count > 0) or len(plan.shards)
 
+    if start_keepalive:
+        try:
+            keepalive_mgr.start_background(poll_interval_seconds=30.0)
+        except Exception as exc:
+            logger.warning("Failed to start background keep-alive scheduler: %s", exc)
+
     if start_dashboard:
         cfg = load_config(data_dir=resolved_data_dir, apply_env=True)
         if cfg.dashboard.enabled:
             try:
-                dashboard_mgr.ensure_running(daemon=True)
+                dashboard_mgr.ensure_running(daemon=True, start_keepalive=False)
             except Exception as exc:
                 logger.warning("Failed to start background web dashboard: %s", exc)
 
@@ -509,6 +528,8 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             refusal = check_unsafe_init_root(ws_root)
             if refusal:
                 return f"{refusal}如确需扫描该目录，请在明确知晓风险后传入 `force=True`。"
+        if not ws_root.is_dir():
+            return f"目标目录不存在：`{ws_root}`。请确认仓库路径后再初始化。"
 
         cfg = load_config(data_dir=resolved_data_dir, workspace_path=ws_root, apply_env=True)
         if preview:
@@ -536,15 +557,19 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         )
         summaries_updated = 0
         summaries_async_count = 0
-        if generate_summaries and rebuilt and is_backend_configured(cfg):
-            if wait_for_summaries:
-                summaries_updated = await generate_module_summaries_async(
-                    plan, scan, cfg, telemetry=telemetry, data_dir=resolved_data_dir
-                )
-                if summaries_updated:
-                    save_shard_plan(plan, data_dir=resolved_data_dir)
+        summaries_skipped_unconfigured = False
+        if generate_summaries:
+            if is_backend_configured(cfg):
+                if wait_for_summaries:
+                    summaries_updated = await generate_module_summaries_async(
+                        plan, scan, cfg, telemetry=telemetry, data_dir=resolved_data_dir
+                    )
+                    if summaries_updated:
+                        save_shard_plan(plan, data_dir=resolved_data_dir)
+                else:
+                    summaries_async_count = _schedule_background_summaries(ws_root, plan, scan, cfg)
             else:
-                summaries_async_count = _schedule_background_summaries(ws_root, plan, scan, cfg)
+                summaries_skipped_unconfigured = True
 
         snapshot = (
             ensure_baseline_snapshot(ws_root, plan, scan, data_dir=resolved_data_dir, force_rebuild=False)
@@ -566,6 +591,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             rebuilt=rebuilt,
             summaries_updated=summaries_updated,
             summaries_async_count=summaries_async_count,
+            summaries_skipped_unconfigured=summaries_skipped_unconfigured,
             dir_breakdown=dir_breakdown,
             runtime_status=effective_status,
             warm_workers=warm_workers,
@@ -690,7 +716,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
 
         if res.ignored_untracked:
             return (
-                f"工作区 `{Path(str(workspace_path)).expanduser().resolve()}` 不存在且未建立 CodeScope 记录，"
+                f"工作区 `{Path(str(workspace_path)).expanduser().resolve()}` 尚未初始化且无 CodeScope 运行记录，"
                 f"已跳过状态写入（关闭匹配常驻进程 {res.closed_workers} 个）。"
             )
 
@@ -987,9 +1013,31 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         return f"{header}\n{res.format_lines()}"
 
     @mcp.tool()
-    async def get_dashboard_url(open_in_browser: bool = False) -> str:
-        """Return the standalone local CodeScope Web Dashboard URL (http://127.0.0.1:<port>) and optionally open it."""
-        url, reused = dashboard_mgr.ensure_running(daemon=True)
+    async def get_dashboard_url(open_in_browser: bool = False, force_start: bool = False) -> str:
+        """Return the standalone local CodeScope Web Dashboard URL (http://127.0.0.1:<port>) and optionally open it.
+
+        Reuses any already-running matching local dashboard instance. When dashboard auto-start is disabled
+        (`dashboard.enabled=false` or `--no-dashboard`) and no live instance exists, reports the disabled state
+        without launching a new HTTP server unless `force_start=True` is passed.
+        """
+        existing_url = dashboard_mgr.probe_existing()
+        if existing_url is not None:
+            url, reused = existing_url, True
+        else:
+            cfg = load_config(data_dir=resolved_data_dir, apply_env=True)
+            if (not start_dashboard or not cfg.dashboard.enabled) and not force_start:
+                reason = (
+                    "服务端以 `--no-dashboard` 启动"
+                    if not start_dashboard
+                    else "配置中 `dashboard.enabled = false`"
+                )
+                return (
+                    f"CodeScope 独立网页管理面板当前未运行，且因{reason}已禁用自动拉起。\n"
+                    f"- 数据目录：{resolved_data_dir}\n"
+                    "- 如需临时拉起面板，请传 `force_start=True` 调用 `get_dashboard_url`，或手动运行本地面板入口。"
+                )
+            url, reused = dashboard_mgr.ensure_running(daemon=True, start_keepalive=False)
+
         display_url = dashboard_mgr.access_url or url
         opened_note = ""
         if open_in_browser:
@@ -1010,18 +1058,55 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
     return mcp, dashboard_mgr
 
 
+@contextlib.contextmanager
+def _graceful_termination_signals() -> Iterator[None]:
+    """Register main-thread SIGTERM / Windows SIGBREAK handlers to guarantee finally cleanup."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous: list[tuple[int, Any]] = []
+    sig_nums: list[int] = []
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            sig_nums.append(int(sig))
+
+    def _handle_terminate(_signum: int, _frame: Any) -> None:
+        raise SystemExit(0)
+
+    for sig in sig_nums:
+        try:
+            prev = signal.getsignal(sig)
+            signal.signal(sig, _handle_terminate)
+            previous.append((sig, prev))
+        except (OSError, ValueError, RuntimeError):
+            continue
+    try:
+        yield
+    finally:
+        for sig, prev in previous:
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError, RuntimeError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="CodeScope MCP stdio server")
     parser.add_argument("--data-dir", type=str, default=None, help="Path to persistent CodeScope data directory")
     parser.add_argument("--no-dashboard", action="store_true", help="Disable auto-starting local web dashboard")
     args = parser.parse_args(argv)
 
-    mcp, dashboard_mgr = create_server(data_dir=args.data_dir, start_dashboard=not args.no_dashboard)
-    try:
-        mcp.run(transport="stdio")
-    finally:
-        get_default_agy_pool().kill_all_sync()
-        dashboard_mgr.stop()
+    with _graceful_termination_signals():
+        mcp, dashboard_mgr = create_server(data_dir=args.data_dir, start_dashboard=not args.no_dashboard)
+        try:
+            mcp.run(transport="stdio")
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            get_default_agy_pool().kill_all_sync()
+            dashboard_mgr.stop()
     return 0
 
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
 import os
 import secrets
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -19,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections.abc import Callable, Iterator
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1328,6 +1331,12 @@ class DashboardServerManager:
         self._url: str | None = None
         self._auth_token: str | None = None
         self._instance_id: str | None = None
+        self._stop_callbacks: list[Callable[[], None]] = []
+
+    def register_stop_callback(self, callback: Callable[[], None]) -> None:
+        """Register an auxiliary stop callback (e.g. server-owned keepalive) invoked on stop()."""
+        with self._lock:
+            self._stop_callbacks.append(callback)
 
     @property
     def url(self) -> str | None:
@@ -1366,57 +1375,100 @@ class DashboardServerManager:
             return False
         return _norm_path(str(remote_dir)) == _norm_path(self.data_dir)
 
+    def _resolve_bind_target(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> tuple[str, int]:
+        cfg: CodeScopeConfig = load_config(data_dir=self.data_dir, apply_env=True)
+        bind_host = (host or cfg.dashboard.host or "127.0.0.1").strip()
+        if bind_host.startswith("[") and bind_host.endswith("]"):
+            bind_host = bind_host[1:-1]
+        if bind_host not in _LOOPBACK_HOSTNAMES:
+            bind_host = "127.0.0.1"
+        preferred_port = int(port if port is not None else cfg.dashboard.port)
+        return bind_host, preferred_port
+
+    def _probe_existing_locked(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> str | None:
+        if self._server is not None and self._url is not None:
+            return self._url
+
+        bind_host, preferred_port = self._resolve_bind_target(host=host, port=port)
+        local_session = _read_session_file(self.data_dir)
+        existing_token = str(local_session.get("auth_token") or "").strip()
+        existing_instance_id = str(local_session.get("instance_id") or "").strip()
+        existing_session_url = str(local_session.get("url") or "").strip()
+
+        if existing_instance_id and existing_token:
+            probe_candidates: list[str] = []
+            if preferred_port > 0:
+                probe_candidates.append(_format_http_url(bind_host, preferred_port))
+            if existing_session_url:
+                canon_sess = _canonicalize_loopback_url(existing_session_url)
+                if canon_sess and canon_sess not in probe_candidates:
+                    probe_candidates.append(canon_sess)
+            url_file = self._url_file()
+            if url_file.is_file():
+                saved_url = url_file.read_text(encoding="utf-8").strip()
+                canon_saved = _canonicalize_loopback_url(saved_url)
+                if canon_saved and canon_saved not in probe_candidates:
+                    probe_candidates.append(canon_saved)
+
+            for cand_url in probe_candidates:
+                if self._is_matching_instance(
+                    probe_dashboard_health(cand_url),
+                    expected_instance_id=existing_instance_id,
+                ):
+                    self._url = cand_url
+                    self._auth_token = existing_token
+                    self._instance_id = existing_instance_id
+                    return cand_url
+
+        if self._server is None:
+            self._url = None
+            self._auth_token = None
+            self._instance_id = None
+        return None
+
+    def probe_existing(
+        self,
+        *,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> str | None:
+        """Read-only probe for an existing live dashboard instance without starting one."""
+        with self._lock:
+            return self._probe_existing_locked(host=host, port=port)
+
     def ensure_running(
         self,
         *,
         host: str | None = None,
         port: int | None = None,
         daemon: bool = True,
+        start_keepalive: bool = True,
     ) -> tuple[str, bool]:
         """Ensure dashboard is reachable. Returns (url, reused_existing)."""
         with self._lock:
             if self._server is not None and self._url is not None:
                 return self._url, True
 
-            cfg: CodeScopeConfig = load_config(data_dir=self.data_dir, apply_env=True)
-            bind_host = (host or cfg.dashboard.host or "127.0.0.1").strip()
-            if bind_host.startswith("[") and bind_host.endswith("]"):
-                bind_host = bind_host[1:-1]
-            if bind_host not in _LOOPBACK_HOSTNAMES:
-                bind_host = "127.0.0.1"
-            preferred_port = int(port if port is not None else cfg.dashboard.port)
+            bind_host, preferred_port = self._resolve_bind_target(host=host, port=port)
+
+            # 1-2. Probe existing CodeScope instance ONLY when local dashboard_session.json has a live instance_id
+            existing_url = self._probe_existing_locked(host=bind_host, port=preferred_port)
+            if existing_url is not None:
+                self._write_url_file(existing_url)
+                return existing_url, True
 
             local_session = _read_session_file(self.data_dir)
             existing_token = str(local_session.get("auth_token") or "").strip()
-            existing_instance_id = str(local_session.get("instance_id") or "").strip()
-            existing_session_url = str(local_session.get("url") or "").strip()
-
-            # 1-2. Probe existing CodeScope instance ONLY when local dashboard_session.json has a live instance_id
-            if existing_instance_id and existing_token:
-                probe_candidates: list[str] = []
-                if preferred_port > 0:
-                    probe_candidates.append(_format_http_url(bind_host, preferred_port))
-                if existing_session_url:
-                    canon_sess = _canonicalize_loopback_url(existing_session_url)
-                    if canon_sess and canon_sess not in probe_candidates:
-                        probe_candidates.append(canon_sess)
-                url_file = self._url_file()
-                if url_file.is_file():
-                    saved_url = url_file.read_text(encoding="utf-8").strip()
-                    canon_saved = _canonicalize_loopback_url(saved_url)
-                    if canon_saved and canon_saved not in probe_candidates:
-                        probe_candidates.append(canon_saved)
-
-                for cand_url in probe_candidates:
-                    if self._is_matching_instance(
-                        probe_dashboard_health(cand_url),
-                        expected_instance_id=existing_instance_id,
-                    ):
-                        self._url = cand_url
-                        self._auth_token = existing_token
-                        self._instance_id = existing_instance_id
-                        self._write_url_file(cand_url)
-                        return cand_url, True
 
             # 3. Bind preferred port or fall back to next available loopback port
             auth_token = existing_token if len(existing_token) >= 32 else secrets.token_urlsafe(32)
@@ -1467,12 +1519,14 @@ class DashboardServerManager:
                 daemon=daemon,
             )
             self._thread.start()
-            self._keepalive = KeepAliveManager(data_dir=self.data_dir)
-            self._keepalive.start_background(poll_interval_seconds=30.0)
+            if start_keepalive:
+                self._keepalive = KeepAliveManager(data_dir=self.data_dir)
+                self._keepalive.start_background(poll_interval_seconds=30.0)
             return self._url, False
 
     def stop(self) -> None:
         with self._lock:
+            callbacks = list(self._stop_callbacks)
             if self._keepalive is not None:
                 try:
                     self._keepalive.stop()
@@ -1497,6 +1551,45 @@ class DashboardServerManager:
                             _write_session_file(self.data_dir, current_session)
                     except Exception:
                         pass
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception as exc:
+                logger.debug("Dashboard auxiliary stop callback error: %s", exc)
+
+
+@contextlib.contextmanager
+def _graceful_dashboard_signals(stop_event: threading.Event) -> Iterator[None]:
+    """Register main-thread SIGTERM / Windows SIGBREAK handlers to exit the dashboard cleanly."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    previous: list[tuple[int, Any]] = []
+    sig_nums: list[int] = []
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            sig_nums.append(int(sig))
+
+    def _handle_terminate(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    for sig in sig_nums:
+        try:
+            prev = signal.getsignal(sig)
+            signal.signal(sig, _handle_terminate)
+            previous.append((sig, prev))
+        except (OSError, ValueError, RuntimeError):
+            continue
+    try:
+        yield
+    finally:
+        for sig, prev in previous:
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError, RuntimeError):
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1509,30 +1602,35 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="[codescope-dashboard] %(message)s")
 
-    manager = DashboardServerManager(data_dir=args.data_dir)
-    url, reused = manager.ensure_running(host=args.host, port=args.port, daemon=False)
-    open_url = manager.access_url or url
+    stop_requested = threading.Event()
+    with _graceful_dashboard_signals(stop_requested):
+        manager = DashboardServerManager(data_dir=args.data_dir)
+        url, reused = manager.ensure_running(host=args.host, port=args.port, daemon=False)
+        open_url = manager.access_url or url
 
-    if args.open_browser:
+        if args.open_browser:
+            try:
+                webbrowser.open(open_url)
+            except Exception as exc:
+                sys.stderr.write(f"[codescope-dashboard] Failed to open browser: {exc}\n")
+
+        if reused:
+            sys.stderr.write(f"[codescope-dashboard] Reusing active dashboard at {open_url}\n")
+            return 0
+
+        sys.stderr.write(
+            f"[codescope-dashboard] Running at {open_url} (data_dir={manager.data_dir}). Press Ctrl+C to stop.\n"
+        )
+        sys.stderr.flush()
         try:
-            webbrowser.open(open_url)
-        except Exception as exc:
-            sys.stderr.write(f"[codescope-dashboard] Failed to open browser: {exc}\n")
-
-    if reused:
-        sys.stderr.write(f"[codescope-dashboard] Reusing active dashboard at {open_url}\n")
-        return 0
-
-    sys.stderr.write(f"[codescope-dashboard] Running at {open_url} (data_dir={manager.data_dir}). Press Ctrl+C to stop.\n")
-    sys.stderr.flush()
-    try:
-        while manager._thread is not None and manager._thread.is_alive():
-            manager._thread.join(timeout=0.5)
-    except KeyboardInterrupt:
-        sys.stderr.write("\n[codescope-dashboard] Shutting down...\n")
-    finally:
-        get_default_agy_pool().kill_all_sync()
-        manager.stop()
+            while not stop_requested.is_set() and manager._thread is not None and manager._thread.is_alive():
+                if stop_requested.wait(timeout=0.5):
+                    break
+        except KeyboardInterrupt:
+            sys.stderr.write("\n[codescope-dashboard] Shutting down...\n")
+        finally:
+            get_default_agy_pool().kill_all_sync()
+            manager.stop()
     return 0
 
 

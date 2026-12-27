@@ -117,6 +117,7 @@ class ExpertAnswer:
     currency: str = "¥"
     raw_content: str = ""
     is_irrelevant: bool = False
+    probe_skipped_reason: str = ""
 
 
 def append_irrelevant_gate_instruction(question: str) -> str:
@@ -1160,28 +1161,29 @@ async def probe_module_cache_async(
                 res.completion_tokens,
                 config.pricing,
             )
-            _safe_record_telemetry(
-                telemetry,
-                RequestTelemetry(
-                    workspace_path=str(scan.workspace_root),
-                    module_id=module_id,
-                    model=config.api.model,
-                    question_preview=question_preview,
-                    status="error",
-                    kind="keepalive",
-                    error_message=(res.error_message or "agy probe failed")[:500],
-                    assemble_ms=assembled.assemble_ms,
-                    llm_ms=res.llm_ms,
-                    total_ms=total_ms,
-                    prompt_tokens=res.prompt_tokens,
-                    cached_tokens=res.cached_tokens,
-                    completion_tokens=res.completion_tokens,
-                    cache_hit_rate=err_hit_rate,
-                    estimated_cost=err_cost,
-                    saved_cost=err_saved,
-                    currency=config.pricing.currency,
-                ),
-            )
+            if not res.probe_skipped_reason:
+                _safe_record_telemetry(
+                    telemetry,
+                    RequestTelemetry(
+                        workspace_path=str(scan.workspace_root),
+                        module_id=module_id,
+                        model=config.api.model,
+                        question_preview=question_preview,
+                        status="error",
+                        kind="keepalive",
+                        error_message=(res.error_message or "agy probe failed")[:500],
+                        assemble_ms=assembled.assemble_ms,
+                        llm_ms=res.llm_ms,
+                        total_ms=total_ms,
+                        prompt_tokens=res.prompt_tokens,
+                        cached_tokens=res.cached_tokens,
+                        completion_tokens=res.completion_tokens,
+                        cache_hit_rate=err_hit_rate,
+                        estimated_cost=err_cost,
+                        saved_cost=err_saved,
+                        currency=config.pricing.currency,
+                    ),
+                )
             return ExpertAnswer(
                 module_id=module_id,
                 ok=False,
@@ -1197,6 +1199,7 @@ async def probe_module_cache_async(
                 estimated_cost=err_cost,
                 saved_cost=err_saved,
                 currency=config.pricing.currency,
+                probe_skipped_reason=res.probe_skipped_reason,
             )
 
         hit_rate, est_cost, saved_cost = compute_cost_metrics(
@@ -1258,6 +1261,7 @@ async def probe_module_cache_async(
             assemble_ms=assembled.assemble_ms,
             total_ms=(time.perf_counter() - wall_start) * 1000.0,
             currency=config.pricing.currency,
+            probe_skipped_reason="workspace_stopped",
         )
 
     url = _chat_completions_url(config.api.base_url)

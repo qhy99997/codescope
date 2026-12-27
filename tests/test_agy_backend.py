@@ -596,13 +596,17 @@ async def test_agy_cli_session_reuse_diff_keepalive_rotation_and_parallel(
         assert logs[5]["resumed_arg"] == cid1
         assert logs[5]["pid"] != pid1
 
-        # Exhausted session (turn_count == max_turns) must NOT be probed by keep-alive!
+        # Exhausted session (turn_count == max_turns) must NOT be probed by keep-alive or log error telemetry!
+        ka_err_before = len([r for r in store.list_requests(kind="keepalive") if r["status"] == "error"])
         probe_exhausted = await probe_module_cache_async(
             plan=plan, scan=scan2, module_id=mod_a, config=cfg,
             telemetry=store, snapshot=snapshot, data_dir=data_dir, agy_pool=pool,
         )
         assert probe_exhausted.ok is False
+        assert probe_exhausted.probe_skipped_reason == "session_rotation_pending"
         assert "max_session_turns" in probe_exhausted.error_message
+        ka_err_after = len([r for r in store.list_requests(kind="keepalive") if r["status"] == "error"])
+        assert ka_err_after == ka_err_before
 
         # 6. Turn 5 rotates cleanly to a fresh session with full Turn 1
         ans5 = await ask_module_async(
@@ -1269,3 +1273,96 @@ async def test_h13_smart_error_classification_session_preservation_and_usage_acc
         assert turn_res.llm_ms >= 50.0  # Includes the 50ms spent on the failed 503 attempt
     finally:
         await pool.close_current_loop_workers()
+
+
+@pytest.mark.asyncio
+async def test_reaper_fast_cross_process_stop_convergence_without_waiting_30s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from codescope.workspace_state import STATUS_STOPPED
+
+    fake_bin, _ = _create_fake_agy_fixture(tmp_path, monkeypatch)
+    repo = tmp_path / "fast_reap_repo"
+    data_dir = tmp_path / "data"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    cfg = CodeScopeConfig(
+        api=ApiConfig(
+            provider="agy_cli",
+            model="gemini-helium-medium",
+            agy_bin=str(fake_bin),
+            agy_agent="codescope-expert",
+            agy_session_mode="stream_json",
+            agy_idle_close_seconds=2400,
+        ),
+        sharding=ShardingConfig(target_tokens=5000, max_tokens=10000),
+        context=ContextConfig(update_mode="diff_overlay"),
+    )
+    scan = scan_workspace(repo)
+    plan = build_shard_plan(scan, cfg.sharding)
+    save_shard_plan(plan, data_dir=data_dir)
+    snapshot = build_baseline_snapshot(plan, scan)
+    save_baseline_snapshot(snapshot, data_dir=data_dir)
+    mod_a = plan.shards[0].module_id
+
+    ws_state = WorkspaceStateStore(data_dir=data_dir)
+    ws_state.set_status(repo, STATUS_RUNNING)
+    telemetry = TelemetryStore(data_dir=data_dir)
+
+    # Full idle interval stays 30s while active stop check interval is 0.1s
+    pool = AgyWorkerPool(
+        reaper_interval_seconds=30.0,
+        active_stop_check_interval_seconds=0.1,
+    )
+    reap_calls = 0
+    real_reap = pool._reap_idle_on_loop
+
+    async def _spy_reap(idle_seconds: float) -> int:
+        nonlocal reap_calls
+        reap_calls += 1
+        return await real_reap(idle_seconds)
+
+    monkeypatch.setattr(pool, "_reap_idle_on_loop", _spy_reap)
+
+    try:
+        ans = await ask_module_async(
+            plan=plan,
+            scan=scan,
+            module_id=mod_a,
+            question="Warm up worker",
+            config=cfg,
+            telemetry=telemetry,
+            snapshot=snapshot,
+            data_dir=data_dir,
+            agy_pool=pool,
+        )
+        assert ans.ok is True
+        assert pool.count_workspace_workers(repo, data_dir=data_dir) == 1
+
+        # Wait past initial baseline fingerprint capture and verify steady state does NOT spam SQLite
+        await asyncio.sleep(0.35)
+        steady_calls = reap_calls
+        await asyncio.sleep(0.35)
+        assert reap_calls == steady_calls
+        assert pool.count_workspace_workers(repo, data_dir=data_dir) == 1
+
+        # Simulate cross-process stop_workspace writing directly to workspace_runtime.db
+        t_stop = time.monotonic()
+        ws_state.set_status(repo, STATUS_STOPPED)
+
+        deadline = t_stop + 2.5
+        while time.monotonic() < deadline:
+            if pool.count_workspace_workers(repo, data_dir=data_dir) == 0:
+                break
+            await asyncio.sleep(0.05)
+
+        elapsed = time.monotonic() - t_stop
+        assert pool.count_workspace_workers(repo, data_dir=data_dir) == 0
+        assert elapsed < 2.5, f"Expected fast cross-process stop convergence (<2.5s), took {elapsed:.2f}s"
+        assert reap_calls == steady_calls + 1
+    finally:
+        await pool.close_current_loop_workers()
+

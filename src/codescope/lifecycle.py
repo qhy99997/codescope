@@ -277,7 +277,7 @@ async def stop_workspace_lifecycle(
     ws_root = Path(raw).expanduser().resolve()
     has_plan = load_shard_plan(ws_root, data_dir=resolved_data_dir) is not None
     has_state = ws_state.get(ws_root) is not None
-    if not ws_root.is_dir() and not has_plan and not has_state:
+    if not has_plan and not has_state:
         closed_workers = await pool.close_workspace_workers(ws_root, data_dir=resolved_data_dir)
         return WorkspaceStopResult(
             all_workspaces=False,
