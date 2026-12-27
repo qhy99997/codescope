@@ -2071,7 +2071,7 @@
       const isRunning = info.runtime_status === 'running';
       const warmWorkers = Number(info.warm_workers || 0);
       const runtimeBadge = isRunning
-        ? `<span class="pill pill-green">专家运行中${warmWorkers ? ` · ${warmWorkers} 热管道` : ''}</span>`
+        ? `<span class="pill pill-green">专家运行中${warmWorkers ? ` · ${warmWorkers} 常驻进程` : ''}</span>`
         : '<span class="pill pill-muted">专家已停止</span>';
       const modeBadge = wsMode === 'diff_overlay'
         ? `<span class="pill pill-green">${info.has_git_baseline ? '冻结基线 + Git Diff' : '冻结基线 + 快照 Diff'}</span>`
@@ -2683,7 +2683,7 @@
           toast(d.error || '停止失败');
           return;
         }
-        toast(`专家已停止（关闭 ${d.closed_workers || 0} 条热管道）`);
+        toast(`专家已停止（关闭 ${d.closed_workers || 0} 个常驻进程）`);
       } catch (e) {
         toast(`停止失败: ${e.message}`);
       } finally {

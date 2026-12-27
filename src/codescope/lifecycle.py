@@ -60,6 +60,7 @@ class WorkspaceStartResult:
     warmup_skipped_reason: str = ""
     warm_workers: int = 0
     provider: str = ""
+    session_mode: str = ""
     model: str = ""
     keepalive_enabled: bool = True
 
@@ -240,6 +241,7 @@ async def start_workspace_lifecycle(
         warmup_skipped_reason=warmup_skipped_reason,
         warm_workers=warm_workers,
         provider=cfg.api.provider,
+        session_mode=cfg.api.agy_session_mode if cfg.api.provider == "agy_cli" else "",
         model=cfg.api.model,
         keepalive_enabled=cfg.keepalive.enabled,
     )

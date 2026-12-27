@@ -301,7 +301,7 @@ def _format_module_directory(
 
     runtime_note = ""
     if runtime_status == STATUS_RUNNING:
-        pipes = f" · 活跃热管道 {warm_workers} 条" if warm_workers > 0 else ""
+        pipes = f" · 活跃常驻进程 {warm_workers} 个" if warm_workers > 0 else ""
         runtime_note = f" · 专家运行态：`running`（运行中{pipes}）"
     elif runtime_status == STATUS_STOPPED:
         runtime_note = " · 专家运行态：`stopped`（已停止，需调用 `start_workspace` 启动后再提问）"
@@ -626,11 +626,21 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             if res.runtime_status == STATUS_RUNNING
             else f"# CodeScope 专家启动已中止（当前已停止） — `{res.workspace_path}`"
         )
+        provider_label = (
+            f"{res.provider} ({res.session_mode})"
+            if res.provider == "agy_cli" and res.session_mode
+            else res.provider
+        )
+        worker_status = (
+            f"活跃常驻 ACP 进程 {res.warm_workers} 个"
+            if res.provider == "agy_cli" and res.session_mode == "acp_fork"
+            else f"活跃常驻进程 {res.warm_workers} 个"
+        )
         lines = [
             title,
-            f"- 运行态：`{res.runtime_status}`（全仓共 {res.shard_count} 个模块专家，活跃热管道 {res.warm_workers} 条）",
+            f"- 运行态：`{res.runtime_status}`（全仓共 {res.shard_count} 个模块专家，{worker_status}）",
             f"- 初始化状态：{'已自动执行本地初始化并上线' if res.auto_initialized else '复用已有分片基线并上线'}",
-            f"- 后端配置：`{res.provider}` / `{res.model}` · 自适应保活：{'开启' if res.keepalive_enabled else '关闭'}",
+            f"- 后端配置：`{provider_label}` / `{res.model}` · 自适应保活：{'开启' if res.keepalive_enabled else '关闭'}",
         ]
         if warmup_line:
             lines.append(warmup_line)
@@ -645,7 +655,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         if dashboard_mgr.url:
             lines.append(f"- 本地管理面板：{dashboard_mgr.url}")
         if backend_ready:
-            lines.append("- 下一步：可直接调用 `route_modules` / `ask_module` / `ask_modules_parallel`；结束开发或切换项目时调用 `stop_workspace` 停保活并释放热管道。")
+            lines.append("- 下一步：可直接调用 `route_modules` / `ask_module` / `ask_modules_parallel`；结束开发或切换项目时调用 `stop_workspace` 停保活并释放常驻进程。")
         else:
             lines.append("- 下一步：本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 已可用；完成上方后端配置后即可调用 `ask_module` / `ask_modules_parallel`。")
         return "\n".join(lines)
@@ -673,7 +683,7 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
             return (
                 "# CodeScope 已停止全部工作区专家\n"
                 f"- 停机工作区数：{len(res.stopped_workspaces)}\n"
-                f"- 已关闭常驻热管道：{res.closed_workers} 条\n"
+                f"- 已关闭常驻进程：{res.closed_workers} 个\n"
                 "- 后台自适应保活已全部暂停；分片基线、快照与历史日志均已保留，随时可调用 `start_workspace` 恢复。\n"
                 "- 停机期间，本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 仍可正常使用。"
             )
@@ -681,14 +691,14 @@ def create_server(data_dir: str | Path | None = None, *, start_dashboard: bool =
         if res.ignored_untracked:
             return (
                 f"工作区 `{Path(str(workspace_path)).expanduser().resolve()}` 不存在且未建立 CodeScope 记录，"
-                f"已跳过状态写入（关闭匹配热管道 {res.closed_workers} 条）。"
+                f"已跳过状态写入（关闭匹配常驻进程 {res.closed_workers} 个）。"
             )
 
         ws_label = res.stopped_workspaces[0] if res.stopped_workspaces else str(workspace_path)
         return (
             f"# CodeScope 专家已停止 — `{ws_label}`\n"
             "- 运行态：`stopped`（已拦截该仓库后续专家提问并暂停后台保活探针）\n"
-            f"- 已关闭常驻热管道：{res.closed_workers} 条\n"
+            f"- 已关闭常驻进程：{res.closed_workers} 个\n"
             "- 分片基线、冻结快照、本地路由索引与历史统计均已保留；再次开发时调用 `start_workspace` 即可秒级恢复。\n"
             "- 停机期间，本地只读工具 `grep_search`、`list_modules` 与 `route_modules` 仍可正常使用。"
         )
